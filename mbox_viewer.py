@@ -870,8 +870,9 @@ class Viewer(QMainWindow):
     def restore(self): self.change_trash(True)
 
     def open_attachment(self):
-        if not self.attachments: return
-        part = self.attachments[self.attach_combo.currentIndex()]
+        index = self.attach_combo.currentIndex()
+        if not 0 <= index < len(self.attachments): return
+        part = self.attachments[index]
         name = safe_filename(decode(part.get_filename()) or 'attachment.bin')
         data = attachment_bytes(part)
         suffix = Path(name).suffix or mimetypes.guess_extension(part.get_content_type()) or '.bin'
@@ -887,8 +888,9 @@ class Viewer(QMainWindow):
         except Exception as exc: QMessageBox.critical(self, 'Open failed', str(exc))
 
     def save_attachment(self):
-        if not self.attachments: return
-        part = self.attachments[self.attach_combo.currentIndex()]
+        index = self.attach_combo.currentIndex()
+        if not 0 <= index < len(self.attachments): return
+        part = self.attachments[index]
         name = safe_filename(decode(part.get_filename()) or 'attachment.bin')
         path, _ = QFileDialog.getSaveFileName(self, 'Save attachment', name)
         if not path: return
@@ -896,7 +898,7 @@ class Viewer(QMainWindow):
             if Path(path).exists() and (Path(path).suffix.lower() in ('.mbox', '.mbx') or managed(path) or any(Path(path).resolve() == Path(a).resolve() for a in self.archives)):
                 QMessageBox.warning(self, 'Protected archive', 'Choose a different output file.'); return
             if Path(path).exists() and QMessageBox.question(self, 'Overwrite?', 'Replace existing file?') != QMessageBox.Yes: return
-            Path(path).write_bytes(part.get_payload(decode=True) or b'')
+            Path(path).write_bytes(attachment_bytes(part))
             self.log(f'Saved attachment: {path}')
         except Exception as exc: QMessageBox.critical(self, 'Save failed', str(exc))
 
