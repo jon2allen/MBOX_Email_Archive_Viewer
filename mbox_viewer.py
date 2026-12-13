@@ -9,6 +9,7 @@ from email.parser import BytesParser
 from email.message import Message
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 import base64
@@ -22,7 +23,7 @@ import bleach
 from PySide6.QtCore import Qt, QThread, Signal, QByteArray, QUrl, QTimer, QAbstractTableModel
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage, QWebEngineSettings, QWebEngineUrlRequestInterceptor, QWebEngineUrlRequestInfo
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtGui import QAction, QTextDocument, QDesktopServices
+from PySide6.QtGui import QAction, QKeySequence, QTextDocument, QDesktopServices
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QTreeWidget, QTreeWidgetItem, QTableView, QTextBrowser,
@@ -549,12 +550,23 @@ class Viewer(QMainWindow):
         self.status = QLabel('Ready - original archives are never modified.')
         self.statusBar().addWidget(self.status, 1)
         menu = self.menuBar().addMenu('File')
+        shortcuts = {'Open MBOX(s)': QKeySequence.StandardKey.Open,
+                     'Export selected email': QKeySequence.StandardKey.Save}
         for label, handler in [('Open MBOX(s)', self.open_files), ('Open Managed Archive...', self.open_managed_archives), ('Import Emails / MBOX Archives...', self.import_emails),
                                ('Export MBOX (Exclude Trash)', self.export_cleaned),
                                ('Export selected email', self.export_message)]:
             action = QAction(label, self)
+            if label in shortcuts: action.setShortcut(shortcuts[label])
             action.triggered.connect(handler)
             menu.addAction(action)
+        find = QAction('Search', self)
+        find.setShortcut(QKeySequence.StandardKey.Find)
+        find.triggered.connect(lambda: (self.search.setFocus(), self.search.selectAll()))
+        menu.addSeparator(); menu.addAction(find)
+        quit_action = QAction('Quit', self)
+        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        quit_action.triggered.connect(self.close)
+        menu.addSeparator(); menu.addAction(quit_action)
         view_menu = self.menuBar().addMenu('View')
         for name in self.panels:
             action=view_menu.addAction(name); action.setCheckable(True); action.setChecked(True)
@@ -874,6 +886,16 @@ class Viewer(QMainWindow):
     def move_to_trash(self): self.change_trash(False)
     def restore(self): self.change_trash(True)
 
+    def quarantine(self, path):
+        """Flag an extracted file as downloaded so Gatekeeper vets it before the first open."""
+        if sys.platform != 'darwin': return
+        value = f'0081;{int(datetime.now().timestamp()):x};{APP};'
+        try:
+            os.setxattr(path, 'com.apple.quarantine', value.encode('utf-8'))
+        except (AttributeError, OSError):
+            try: subprocess.run(['/usr/bin/xattr', '-w', 'com.apple.quarantine', value, str(path)], capture_output=True, timeout=5)
+            except (OSError, subprocess.SubprocessError): pass
+
     def open_attachment(self):
         index = self.attach_combo.currentIndex()
         if not 0 <= index < len(self.attachments): return
@@ -886,6 +908,7 @@ class Viewer(QMainWindow):
         try:
             folder.mkdir(parents=True, exist_ok=True)
             if not path.exists(): path.write_bytes(data)
+            self.quarantine(path)
             if QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
                 self.log(f'Opened attachment: {path}')
             else:
@@ -1142,7 +1165,6 @@ class Viewer(QMainWindow):
 
 if __name__ == '__main__':
     app = QApplication(sys.argv)
-    app.setStyle('Fusion')
     try:
         migrate_settings()
     except Exception as exc:
