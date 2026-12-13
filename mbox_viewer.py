@@ -251,6 +251,46 @@ class ScanThread(QThread):
             self.failed.emit(self.path, str(exc))
 
 
+class ImportThread(QThread):
+    """Builds the replacement managed archive in a temp file, off the UI thread."""
+    built = Signal(str, object)
+    failed = Signal(str)
+    def __init__(self, destination, sources, deleted_keys):
+        super().__init__()
+        self.destination = destination
+        self.sources = list(sources)
+        self.deleted = set(deleted_keys)
+    def run(self):
+        temp = None
+        try:
+            fd, temp = tempfile.mkstemp(dir=MANAGED, suffix='.partial'); os.close(fd)
+            out = mailbox.mbox(temp, create=False)
+            seen = set(); remapped = set(); added = skipped = 0; errors = []
+            try:
+                if Path(self.destination).exists():
+                    src = mailbox.mbox(self.destination, create=False)
+                    try:
+                        for key in src.iterkeys():
+                            msg = src.get_message(key); newkey = out.add(msg); seen.add(fingerprint(msg))
+                            if str(key) in self.deleted: remapped.add(str(newkey))
+                    finally: src.close()
+                for source in self.sources:
+                    try:
+                        for msg in read_import(source):
+                            mark = fingerprint(msg)
+                            if mark in seen: skipped += 1; continue
+                            out.add(msg); seen.add(mark); added += 1
+                    except Exception as exc: errors.append(f'{source}: {exc}')
+                out.flush()
+            finally: out.close()
+            built = temp; temp = None
+            self.built.emit(built, {'added': added, 'skipped': skipped, 'errors': errors, 'deleted': remapped})
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        finally:
+            if temp and Path(temp).exists(): Path(temp).unlink(missing_ok=True)
+
+
 class Floating(QDialog):
     def __init__(self, owner, name):
         super().__init__(owner, Qt.WindowType.Window)
@@ -322,6 +362,7 @@ class Viewer(QMainWindow):
         self.interceptor = OfflineInterceptor(self.profile)
         self.profile.setUrlRequestInterceptor(self.interceptor)
         self.worker = None
+        self.import_thread = None
         self.current = None
         self.message = None
         self.attachments = []
@@ -701,6 +742,8 @@ class Viewer(QMainWindow):
     def busy(self):
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.information(self, 'Indexing', 'Please wait for indexing to finish.'); return True
+        if self.import_thread is not None and self.import_thread.isRunning():
+            QMessageBox.information(self, 'Importing', 'Please wait for the import to finish.'); return True
         return False
 
     def open_settings(self):
@@ -780,49 +823,49 @@ class Viewer(QMainWindow):
             else: dest = MANAGED / choice
         if not managed(dest) or dest.is_symlink() or any(Path(p).resolve() == dest.resolve() for p in paths):
             QMessageBox.warning(self, 'Invalid destination', 'Cannot import an archive into itself or outside managed storage.'); return
-        path = str(dest.resolve()); old = self.archives.get(path)
-        temp = None
-        try:
-            fd, temp = tempfile.mkstemp(dir=MANAGED, suffix='.partial'); os.close(fd)
-            out = mailbox.mbox(temp, create=False)
-            seen = set(); deleted = set(); added = skipped = 0; errors = []
-            old_id = archive_id(path) if dest.exists() else None
-            try:
-                if dest.exists():
-                    src = mailbox.mbox(path, create=False)
-                    try:
-                        for key in src.iterkeys():
-                            msg = src.get_message(key); newkey = out.add(msg); seen.add(fingerprint(msg))
-                            if str(key) in self.trash.get(old_id, set()): deleted.add(str(newkey))
-                    finally: src.close()
-                for source in paths:
-                    try:
-                        for msg in read_import(source):
-                            f = fingerprint(msg)
-                            if f in seen: skipped += 1; continue
-                            out.add(msg); seen.add(f); added += 1
-                    except Exception as exc: errors.append(f'{source}: {exc}')
-                out.flush()
-            finally: out.close()
-            summary = f'{added:,} new emails; {skipped:,} duplicates skipped; {len(errors)} source errors.'
-            if errors: summary += '\n' + '\n'.join(errors)
-            if not added or QMessageBox.question(self, 'Confirm import', summary + f'\n\nImport into {dest.name}? Original sources remain unchanged.') != QMessageBox.Yes:
-                self.log(summary); return
-            if old: old['box'].close()
-            try: os.replace(temp, path)
-            except Exception:
-                if old: old['box'] = mailbox.mbox(path, create=False)
-                raise
-            self.trash[archive_id(path)] = deleted
-            if old:
-                self.archives.pop(path); self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(old['item']))
-            self.save_state()
-            self.pending = [path]; self.scan_next()
-            self.log('Import complete: ' + summary)
-            QMessageBox.information(self, 'Import complete', summary)
-        except Exception as exc: QMessageBox.critical(self, 'Import failed', str(exc))
-        finally:
-            if temp and Path(temp).exists(): Path(temp).unlink()
+        path = str(dest.resolve())
+        deleted = set(self.trash.get(archive_id(path), set())) if dest.exists() else set()
+        self.import_thread = ImportThread(path, paths, deleted)
+        self.import_thread.built.connect(lambda temp, result: self.import_built(path, dest, temp, result))
+        self.import_thread.failed.connect(lambda message: self.import_failed(message))
+        self.scan_progress_bar.setRange(0, 0)
+        self.scan_progress_bar.setVisible(True)
+        self.status.setText(f'Importing into {dest.name} - please wait...')
+        self.import_thread.start()
+
+    def import_progress_done(self):
+        self.scan_progress_bar.setVisible(False)
+
+    def import_failed(self, message):
+        self.import_progress_done()
+        QMessageBox.critical(self, 'Import failed', message)
+
+    def import_built(self, path, dest, temp, result):
+        self.import_progress_done()
+        added, skipped, errors = result['added'], result['skipped'], result['errors']
+        summary = f'{added:,} new emails; {skipped:,} duplicates skipped; {len(errors)} source errors.'
+        if errors: summary += '\n' + '\n'.join(errors)
+        old = self.archives.get(path)
+        if not added:
+            Path(temp).unlink(missing_ok=True)
+            self.log(summary)
+            QMessageBox.information(self, 'Nothing imported', summary); return
+        if QMessageBox.question(self, 'Confirm import', summary + f'\n\nImport into {dest.name}? Original sources remain unchanged.') != QMessageBox.Yes:
+            Path(temp).unlink(missing_ok=True)
+            self.log(summary); return
+        if old: old['box'].close()
+        try: os.replace(temp, path)
+        except Exception as exc:
+            if old: old['box'] = mailbox.mbox(path, create=False)
+            Path(temp).unlink(missing_ok=True)
+            QMessageBox.critical(self, 'Import failed', str(exc)); return
+        self.trash[archive_id(path)] = result['deleted']
+        if old:
+            self.archives.pop(path); self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(old['item']))
+        self.save_state()
+        self.pending = [path]; self.scan_next()
+        self.log('Import complete: ' + summary)
+        QMessageBox.information(self, 'Import complete', summary)
 
     def archive_menu(self, pos):
         item = self.tree.itemAt(pos)
@@ -1172,6 +1215,8 @@ class Viewer(QMainWindow):
             QMessageBox.information(self, "Export", "Wait for printing or PDF export to finish."); event.ignore(); return
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.information(self, 'Indexing', 'Please wait for indexing to finish before closing.'); event.ignore(); return
+        if self.import_thread is not None and self.import_thread.isRunning():
+            QMessageBox.information(self, 'Importing', 'Please wait for the import to finish before closing.'); event.ignore(); return
         try:
             self.save_state()
         except Exception as exc:
