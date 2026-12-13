@@ -1070,10 +1070,7 @@ class Viewer(QMainWindow):
         def finish(data):
             try:
                 if not data: raise ValueError('Chromium returned no PDF data')
-                if path: Path(path).write_bytes(bytes(data)); self.log(f'Exported: {path}')
-                else:
-                    # Print using the view's native print API instead of a text-only document.
-                    raise RuntimeError('Unexpected print job')
+                Path(path).write_bytes(bytes(data)); self.log(f'Exported: {path}')
             except Exception as exc: QMessageBox.critical(self, 'PDF export failed', str(exc))
             finally:
                 self.print_jobs.remove((page, printer)); page.deleteLater()
@@ -1111,7 +1108,6 @@ class Viewer(QMainWindow):
         if not destination: return
         if Path(destination).exists() or managed(destination):
             QMessageBox.warning(self, 'Original protected', 'Choose a new filename outside managed storage. Existing archives cannot be overwritten.'); return
-        if Path(destination).exists() and QMessageBox.question(self, 'Overwrite?', 'Replace existing output archive?') != QMessageBox.Yes: return
         temp = destination+'.partial'
         try:
             if Path(temp).exists(): raise FileExistsError(f'Temporary output already exists: {temp}')
@@ -1136,7 +1132,10 @@ class Viewer(QMainWindow):
             QMessageBox.information(self, "Export", "Wait for printing or PDF export to finish."); event.ignore(); return
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.information(self, 'Indexing', 'Please wait for indexing to finish before closing.'); event.ignore(); return
-        self.save_state()
+        try:
+            self.save_state()
+        except Exception as exc:
+            self.log(f'Settings not saved: {exc}')
         for name in list(self.floating): self.dock(name)
         for archive in self.archives.values(): archive['box'].close()
         event.accept()
