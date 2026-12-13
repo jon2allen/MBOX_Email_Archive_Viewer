@@ -229,6 +229,7 @@ def archive_id(path):
 class ScanThread(QThread):
     finished_scan = Signal(str, str, object)
     failed = Signal(str, str)
+    progress = Signal(str, int, int)
     def __init__(self, path):
         super().__init__(); self.path = path
     def run(self):
@@ -237,10 +238,12 @@ class ScanThread(QThread):
             box = mailbox.mbox(self.path, create=False)
             rows = []
             try:
-                for key in box.iterkeys():
+                total = len(box)
+                for done, key in enumerate(box.iterkeys(), 1):
                     msg = box.get_message(key)
                     if msg is None: continue
                     rows.append((key, decode(msg.get('From')), decode(msg.get('To')), decode(msg.get('Subject')), decode(msg.get('Date')), any(p.get_filename() for p in msg.walk())))
+                    if done % 500 == 0: self.progress.emit(self.path, done, total)
             finally:
                 box.close()
             self.finished_scan.emit(self.path, ident, rows)
@@ -549,6 +552,11 @@ class Viewer(QMainWindow):
 
         self.status = QLabel('Ready - original archives are never modified.')
         self.statusBar().addWidget(self.status, 1)
+        self.scan_progress_bar = QProgressBar()
+        self.scan_progress_bar.setMaximumWidth(220)
+        self.scan_progress_bar.setTextVisible(False)
+        self.scan_progress_bar.setVisible(False)
+        self.statusBar().addPermanentWidget(self.scan_progress_bar)
         menu = self.menuBar().addMenu('File')
         shortcuts = {'Open MBOX(s)': QKeySequence.StandardKey.Open,
                      'Export selected email': QKeySequence.StandardKey.Save}
@@ -602,9 +610,18 @@ class Viewer(QMainWindow):
         self.worker = ScanThread(path)
         self.worker.finished_scan.connect(self.scanned)
         self.worker.failed.connect(self.scan_failed)
+        self.worker.progress.connect(self.scan_progress)
+        self.scan_progress_bar.setRange(0, 0)
+        self.scan_progress_bar.setVisible(True)
         self.worker.start()
 
+    def scan_progress(self, path, done, total):
+        self.scan_progress_bar.setRange(0, max(1, total))
+        self.scan_progress_bar.setValue(done)
+        self.status.setText(f'Indexing {Path(path).name}: {done:,} of {total:,} messages...')
+
     def scanned(self, path, ident, rows):
+        self.scan_progress_bar.setVisible(False)
         try:
             box = mailbox.mbox(path, create=False)
             self.archives[path] = {'id': ident, 'rows': rows, 'box': box}
@@ -630,6 +647,7 @@ class Viewer(QMainWindow):
         self.scan_next()
 
     def scan_failed(self, path, error):
+        self.scan_progress_bar.setVisible(False)
         QMessageBox.warning(self, 'MBOX indexing failed', f'{path}\n\n{error}')
         self.scan_next()
 
