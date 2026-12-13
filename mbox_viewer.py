@@ -219,9 +219,8 @@ def archive_id(path):
     size = p.stat().st_size
     digest = hashlib.sha256(str(size).encode('ascii'))
     with p.open('rb') as stream:
-        digest.update(stream.read(4096))
-        if size > 4096:
-            stream.seek(size - 4096)
+        for offset in (0, max(0, size // 2 - 2048), max(0, size - 4096)):
+            stream.seek(offset)
             digest.update(stream.read(4096))
     return digest.hexdigest()
 
