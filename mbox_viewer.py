@@ -3,8 +3,10 @@ import hashlib
 import html
 import json
 import mailbox
+import mimetypes
 import tempfile
 from email.parser import BytesParser
+from email.message import Message
 import os
 import re
 import sys
@@ -13,16 +15,17 @@ import base64
 from email import policy
 from email.header import decode_header, make_header
 from email.utils import parsedate_to_datetime, parseaddr
+from functools import lru_cache
 from pathlib import Path
 
 import bleach
-from PySide6.QtCore import Qt, QThread, Signal, QByteArray, QUrl, QTimer
+from PySide6.QtCore import Qt, QThread, Signal, QByteArray, QUrl, QTimer, QAbstractTableModel
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage, QWebEngineSettings, QWebEngineUrlRequestInterceptor, QWebEngineUrlRequestInfo
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtGui import QAction, QTextDocument, QDesktopServices
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QSplitter, QTreeWidget, QTreeWidgetItem, QTableWidget, QTableWidgetItem, QTextBrowser,
+    QSplitter, QTreeWidget, QTreeWidgetItem, QTableView, QTextBrowser,
     QPushButton, QFileDialog, QMessageBox, QLineEdit, QLabel, QComboBox, QMenu, QHeaderView,
     QAbstractItemView, QProgressBar, QTextEdit, QToolBar, QDialog, QDialogButtonBox, QFormLayout, QSizePolicy, QInputDialog, QListWidget, QListWidgetItem)
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Preformatted
@@ -41,6 +44,7 @@ class OfflinePage(QWebEnginePage):
     def createWindow(self, kind):
         return None
 
+@lru_cache(maxsize=None)
 def date_key(value):
     try:
         dt = parsedate_to_datetime(value)
@@ -143,17 +147,23 @@ def decode(value):
 
 def body_parts(msg):
     plain, rich, attachments = [], [], []
-    for part in msg.walk():
+
+    def collect(part):
         if part.is_multipart():
-            continue
-        disposition = part.get_content_disposition()
-        filename = part.get_filename()
-        if filename or disposition == 'attachment':
+            if part.get_content_type() == 'message/rfc822' and (part.get_filename() or part.get_content_disposition() == 'attachment'):
+                attachments.append(part)
+                return
+            payload = part.get_payload()
+            for child in payload if isinstance(payload, list) else []:
+                if isinstance(child, Message):
+                    collect(child)
+            return
+        if part.get_filename() or part.get_content_disposition() == 'attachment':
             attachments.append(part)
-            continue
+            return
         ctype = part.get_content_type()
         if ctype not in ('text/plain', 'text/html'):
-            continue
+            return
         try:
             content = part.get_content()
             if not isinstance(content, str):
@@ -162,6 +172,8 @@ def body_parts(msg):
             raw = part.get_payload(decode=True) or b''
             content = raw.decode(part.get_content_charset() or 'utf-8', errors='replace')
         (rich if ctype == 'text/html' else plain).append(content)
+
+    collect(msg)
     return '\n'.join(plain), '\n'.join(rich), attachments
 
 
@@ -190,10 +202,28 @@ def safe_filename(name):
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip('. ')[:160] or 'attachment'
 
 
+def attachment_bytes(part):
+    data = part.get_payload(decode=True)
+    if data is not None:
+        return data
+    inner = part.get_payload()
+    if isinstance(inner, list) and inner:
+        return inner[0].as_bytes(policy=policy.default)
+    if isinstance(inner, str):
+        return inner.encode('utf-8', 'replace')
+    return b''
+
+
 def archive_id(path):
     p = Path(path)
-    st = p.stat()
-    return hashlib.sha256(f'{p.resolve()}|{st.st_size}|{st.st_mtime_ns}'.encode()).hexdigest()
+    size = p.stat().st_size
+    digest = hashlib.sha256(str(size).encode('ascii'))
+    with p.open('rb') as stream:
+        digest.update(stream.read(4096))
+        if size > 4096:
+            stream.seek(size - 4096)
+            digest.update(stream.read(4096))
+    return digest.hexdigest()
 
 
 class ScanThread(QThread):
@@ -228,6 +258,47 @@ class Floating(QDialog):
     def closeEvent(self,event):
         event.ignore()
         self.owner.dock(self.name)
+
+class MessageModel(QAbstractTableModel):
+    """Read-only table model over (key, sender, recipient, subject, date, attached) rows."""
+    HEADERS = ('From', 'Subject', 'Date', 'To', 'Attachment')
+    FIELDS = (1, 3, 4, 2, 5)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rows = []
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self.rows = list(rows)
+        self.endResetModel()
+
+    def rowCount(self, parent=None):
+        return 0 if parent is not None and parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=None):
+        return 0 if parent is not None and parent.isValid() else len(self.HEADERS)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or not 0 <= index.row() < len(self.rows):
+            return None
+        row = self.rows[index.row()]
+        if role == Qt.DisplayRole:
+            if index.column() == 4:
+                return 'Yes' if row[5] else ''
+            return row[self.FIELDS[index.column()]]
+        if role == Qt.UserRole:
+            return row[0]
+        return None
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return self.HEADERS[section]
+        return None
+
+    def key_at(self, row):
+        return self.rows[row][0]
+
 
 class Viewer(QMainWindow):
     def __init__(self):
@@ -386,9 +457,11 @@ class Viewer(QMainWindow):
         toolbar.addSeparator()
         toolbar.addWidget(QLabel('Search: '))
         self.search = QLineEdit()
-        self.search.setPlaceholderText('Sender, recipient, subject (loaded archives)')
+        self.search.setPlaceholderText('Sender, recipient, subject, date (selected archive)')
         self.search.setMinimumWidth(220)
-        self.search.textChanged.connect(self.refresh_list)
+        self.search_timer = QTimer(self); self.search_timer.setSingleShot(True); self.search_timer.setInterval(180)
+        self.search_timer.timeout.connect(self.refresh_list)
+        self.search.textChanged.connect(lambda *_: self.search_timer.start())
         toolbar.addWidget(self.search)
 
         self.tree = QTreeWidget()
@@ -398,8 +471,13 @@ class Viewer(QMainWindow):
         self.tree.customContextMenuRequested.connect(self.archive_menu)
         self.make_panel('Archives', self.tree, self.left)
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(['From', 'Subject', 'Date', 'To', 'Attachment'])
+        self.model = MessageModel(self)
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setSortingEnabled(False)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideRight)
+        self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -409,7 +487,7 @@ class Viewer(QMainWindow):
         header.sectionClicked.connect(self.header_sort)
         self.update_sort_indicator()
         toolbar.addAction('Sort options', self.sort_dialog)
-        self.table.itemSelectionChanged.connect(self.show_message)
+        self.table.selectionModel().selectionChanged.connect(self.show_message)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.email_menu)
         self.table.viewport().installEventFilter(self)
@@ -427,7 +505,7 @@ class Viewer(QMainWindow):
         self.mode.currentTextChanged.connect(self.render_current)
         controls.addWidget(self.mode)
         controls.addStretch(1)
-        for label, delta in [('−', -.1), ('100%', 0), ('+', .1)]:
+        for label, delta in [('-', -.1), ('100%', 0), ('+', .1)]:
             button = QPushButton(label)
             button.setMinimumWidth(0); button.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
             button.clicked.connect(lambda checked=False, d=delta: self.zoom(d))
@@ -453,6 +531,10 @@ class Viewer(QMainWindow):
         attachments_row.addWidget(QLabel('Attachments:'))
         self.attach_combo = QComboBox()
         attachments_row.addWidget(self.attach_combo, 1)
+        open_button = QPushButton('Open attachment')
+        open_button.setToolTip('Extract to the Opened Attachments folder and open with the default application')
+        open_button.clicked.connect(self.open_attachment)
+        attachments_row.addWidget(open_button)
         save_button = QPushButton('Save attachment')
         save_button.clicked.connect(self.save_attachment)
         attachments_row.addWidget(save_button)
@@ -465,7 +547,7 @@ class Viewer(QMainWindow):
         self.make_panel('Command Console', self.console, self.root)
         self.root.setStretchFactor(1,0); self.left.setStretchFactor(0,0); self.left.setStretchFactor(1,1)
 
-        self.status = QLabel('Ready — original archives are never modified.')
+        self.status = QLabel('Ready - original archives are never modified.')
         self.statusBar().addWidget(self.status, 1)
         menu = self.menuBar().addMenu('File')
         for label, handler in [('Open MBOX(s)', self.open_files), ('Open Managed Archive...', self.open_managed_archives), ('Import Emails / MBOX Archives...', self.import_emails),
@@ -492,7 +574,7 @@ class Viewer(QMainWindow):
         menu.addAction('Open Managed Archives Folder', self.open_managed)
         self.update_actions()
         self.fit_timer = QTimer(self); self.fit_timer.setSingleShot(True); self.fit_timer.timeout.connect(self.apply_fit)
-        self.log('Ready — original archives are never modified.')
+        self.log('Ready - original archives are never modified.')
 
     def open_files(self):
         if self.busy(): return
@@ -505,7 +587,7 @@ class Viewer(QMainWindow):
         if not self.pending:
             self.log('Archives loaded.'); return
         path = self.pending.pop(0)
-        self.log(f'Indexing {Path(path).name} — please wait...')
+        self.log(f'Indexing {Path(path).name} - please wait...')
         self.worker = ScanThread(path)
         self.worker.finished_scan.connect(self.scanned)
         self.worker.failed.connect(self.scan_failed)
@@ -539,8 +621,8 @@ class Viewer(QMainWindow):
         if not items: return None
         return items[0].data(0, Qt.UserRole)
 
-    def refresh_list(self):
-        self.table.blockSignals(True); self.table.setRowCount(0)
+    def refresh_list(self, *_):
+        self.table.blockSignals(True); self.model.set_rows([])
         self.current = None; self.message = None; self.attachments = []
         self.remote = False; self.interceptor.allow_images = False
         self.privacy_label.setText('External content blocked for privacy.')
@@ -555,21 +637,17 @@ class Viewer(QMainWindow):
                 deleted = self.trash.get(archive['id'], set())
                 rows = [(key, sender, recipient, subject, date, attached) for key, sender, recipient, subject, date, attached in archive['rows'] if (str(key) in deleted) == (mode == 'trash') and query in (sender+' '+recipient+' '+subject+' '+date).casefold()]
                 rows = sort_rows(rows, self.sort_specs)
-                self.table.setRowCount(len(rows))
-                for i, (key, sender, recipient, subject, date, attached) in enumerate(rows):
-                    for col, value in enumerate((sender, subject, date, recipient, 'Yes' if attached else '')):
-                        cell = QTableWidgetItem(value); cell.setData(Qt.UserRole, key)
-                        self.table.setItem(i, col, cell)
+                self.model.set_rows(rows)
                 self.log(f'{len(rows):,} messages shown · {Path(path).name} · {mode}')
         self.table.blockSignals(False)
         self.update_actions()
 
-    def show_message(self):
-        choice = self.selected_archive(); items = self.table.selectedItems()
+    def show_message(self, *_):
+        choice = self.selected_archive(); items = self.table.selectionModel().selectedRows()
         self.update_actions()
         if not choice or not items:
             self.current = None; self.message = None; self.attachments = []; self.viewer.stop(); self.viewer.setHtml(''); self.heading.setText('Select a message.'); self.attach_combo.clear(); return
-        path, _ = choice; key = items[0].data(Qt.UserRole)
+        path, _ = choice; key = self.model.key_at(items[0].row())
         try:
             msg = self.archives[path]['box'].get_message(key)
             if msg is None: return
@@ -769,7 +847,7 @@ class Viewer(QMainWindow):
         item.child(0).setText(0, f'All Emails ({total-n:,})'); item.child(1).setText(0, f'Trash ({n:,})')
 
     def update_actions(self):
-        choice = self.selected_archive(); selected = bool(self.table.selectedItems())
+        choice = self.selected_archive(); selected = bool(self.table.selectionModel().selectedRows())
         self.trash_action.setEnabled(bool(choice and selected and choice[1] == 'inbox'))
         self.restore_action.setEnabled(bool(choice and selected and choice[1] == 'trash'))
 
@@ -780,7 +858,7 @@ class Viewer(QMainWindow):
     def change_trash(self, restore):
         choice = self.selected_archive()
         if not choice or choice[1] != ('trash' if restore else 'inbox'): return
-        path = choice[0]; keys = {str(i.data(Qt.UserRole)) for i in self.table.selectedItems()}
+        path = choice[0]; keys = {str(self.model.key_at(i.row())) for i in self.table.selectionModel().selectedRows()}
         if not keys: return
         deleted = self.trash.setdefault(self.archives[path]['id'], set())
         if restore: deleted.difference_update(keys)
@@ -790,6 +868,23 @@ class Viewer(QMainWindow):
 
     def move_to_trash(self): self.change_trash(False)
     def restore(self): self.change_trash(True)
+
+    def open_attachment(self):
+        if not self.attachments: return
+        part = self.attachments[self.attach_combo.currentIndex()]
+        name = safe_filename(decode(part.get_filename()) or 'attachment.bin')
+        data = attachment_bytes(part)
+        suffix = Path(name).suffix or mimetypes.guess_extension(part.get_content_type()) or '.bin'
+        folder = DATA_DIR / 'Opened Attachments'
+        path = folder / f'{Path(name).stem}-{hashlib.sha1(data).hexdigest()[:8]}{suffix}'
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if not path.exists(): path.write_bytes(data)
+            if QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                self.log(f'Opened attachment: {path}')
+            else:
+                QMessageBox.warning(self, 'Open failed', 'No application accepted this file. Use Save attachment instead.')
+        except Exception as exc: QMessageBox.critical(self, 'Open failed', str(exc))
 
     def save_attachment(self):
         if not self.attachments: return
