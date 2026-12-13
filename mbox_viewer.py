@@ -608,6 +608,12 @@ class Viewer(QMainWindow):
             item.setExpanded(True)
             if not self.tree.selectedItems(): self.tree.setCurrentItem(item)
             self.log(f'Indexed {len(rows):,} messages from {Path(path).name}.')
+            if not rows:
+                QMessageBox.warning(self, 'No messages found',
+                    f'{Path(path).name} was opened but contains no messages.\n\n'
+                    'The file may be empty, or it may not be a real mbox archive '
+                    '(a corrupt or partial download looks the same from here). '
+                    'It has been opened read-only and nothing was changed.')
         except Exception as exc:
             QMessageBox.warning(self, 'Open error', str(exc))
         self.scan_next()
