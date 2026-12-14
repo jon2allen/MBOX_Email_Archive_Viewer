@@ -12,7 +12,7 @@ well, and fixes a set of parsing, scaling and packaging problems listed under
 ## Requirements
 
 - Python 3.10 or newer
-- `PySide6 >= 6.6` (ships Qt WebEngine), `reportlab`, `bleach`
+- `PySide6 >= 6.6` (ships Qt WebEngine), `bleach`
 - macOS 12+, Windows 10+, or a Linux desktop with X11/Wayland
 
 ## Install and run

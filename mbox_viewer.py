@@ -26,16 +26,12 @@ from PySide6.QtCore import (Qt, QThread, Signal, QByteArray, QBuffer, QUrl, QTim
 from PySide6.QtWebEngineCore import (QWebEngineProfile, QWebEnginePage, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
     QWebEngineUrlRequestInfo, QWebEngineUrlRequestJob, QWebEngineUrlScheme, QWebEngineUrlSchemeHandler)
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtGui import QAction, QKeySequence, QTextDocument, QDesktopServices
+from PySide6.QtGui import QAction, QKeySequence, QDesktopServices
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QSplitter, QTreeWidget, QTreeWidgetItem, QTableView, QTextBrowser,
+    QSplitter, QTreeWidget, QTreeWidgetItem, QTableView,
     QPushButton, QFileDialog, QMessageBox, QLineEdit, QLabel, QComboBox, QMenu, QHeaderView,
     QAbstractItemView, QCheckBox, QProgressBar, QTextEdit, QToolBar, QDialog, QDialogButtonBox, QFormLayout, QSizePolicy, QInputDialog, QListWidget, QListWidgetItem)
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Preformatted
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.lib.enums import TA_LEFT
-from reportlab.lib import colors
 
 VIEW_SCHEME = 'mboxview'
 ALLOWED_SCHEMES = ('data', 'about', VIEW_SCHEME)
@@ -381,7 +377,7 @@ def fold_fragments(rows):
     fragments = {}
     parent = None
     for row in rows:
-        key, sender, recipient, subject, date = row[:5]
+        key, sender, _, subject, date = row[:5]
         if sender or subject or date:
             parent = key
         elif parent is not None:
@@ -992,7 +988,7 @@ class Viewer(QMainWindow):
             self.current = (path, key); self.message = msg
             self.current_extra = self.fragment_text(path, key)
             self.remote = self.sender_address() in self.trusted and bool(self.sender_address())
-            plain, rich, self.attachments = body_parts(msg)
+            _, _, self.attachments = body_parts(msg)
             subject = decode(msg.get('Subject'))
             self.heading.setText(f'<b>{html.escape(subject)}</b><br>From: {html.escape(decode(msg.get("From")))}<br>To: {html.escape(decode(msg.get("To")))}<br>Date: {html.escape(decode(msg.get("Date")))}')
             self.render_current()
@@ -1491,7 +1487,6 @@ class Viewer(QMainWindow):
         for i, size in enumerate(sizes): self.table.setColumnWidth(i,size)
 
     def eventFilter(self, obj, event):
-        from PySide6.QtCore import QEvent
         if event.type() == QEvent.Resize:
             if hasattr(self,'table') and obj == self.table.viewport(): QTimer.singleShot(0,self.resize_columns)
             if hasattr(self,'viewer') and obj == self.viewer and self.fit_mode and hasattr(self,'fit_timer'): self.fit_timer.start(150)
