@@ -1,7 +1,7 @@
 # MBOX Email Archive Viewer
 
-An offline desktop reader for `.mbox` / `.mbx` email archives, the format Gmail
-Takeout produces. PySide6 (Qt 6) application, single file, no network access
+Version 2.0.0. An offline desktop reader for `.mbox` / `.mbx` email archives,
+the format Gmail Takeout produces. PySide6 (Qt 6) application, single file, no network access
 beyond the images you explicitly allow.
 
 This is a fork of [aworkman68/MBOX_Email_Archive_Viewer](https://github.com/aworkman68/MBOX_Email_Archive_Viewer)

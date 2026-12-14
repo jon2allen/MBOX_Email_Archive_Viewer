@@ -199,6 +199,7 @@ def render_html(msg, mode, headers=False, remote=False, extra=''):
     return prefix + content
 
 APP = 'MBOX Email Archive Viewer'
+VERSION = '2.0.0'
 DATA_DIR = Path.home() / APP
 LEGACY_STATE = Path.home() / '.mbox_email_archive_viewer.json'
 STATE = DATA_DIR / LEGACY_STATE.name
@@ -509,7 +510,7 @@ class MessageModel(QAbstractTableModel):
 class Viewer(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(APP + ' v2.0.0')
+        self.setWindowTitle(f'{APP} v{VERSION}')
         self.resize(1250, 760)
         self.archives = {}  # path: {id, rows, box}
         self.closed_archives = set()
