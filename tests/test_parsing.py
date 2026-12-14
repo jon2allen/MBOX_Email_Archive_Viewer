@@ -4,14 +4,13 @@ import os
 import shutil
 import tempfile
 import unittest
-from pathlib import Path
-
 from datetime import datetime
-
 from email import policy as email_policy
 from email.parser import BytesParser
+from pathlib import Path
 
 import support
+
 import mbox_viewer as M
 
 
@@ -29,7 +28,7 @@ class Base(unittest.TestCase):
 class BodyParts(Base):
     def test_forwarded_message_becomes_attachment(self):
         msg = self.msg(support.forwarded_mbox)
-        plain, rich, attachments = M.body_parts(msg)
+        plain, _, attachments = M.body_parts(msg)
         self.assertEqual([a.get_filename() for a in attachments], ['original.eml'])
         self.assertNotIn('INNER BODY TEXT', plain)
         self.assertIn('outer body', plain)

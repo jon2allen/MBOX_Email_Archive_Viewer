@@ -1,0 +1,13 @@
+[lint]
+# Naive datetimes are intentional: date filtering compares against the date
+# as written in the header (local time), and log/registration stamps are
+# local-time by design. Blind excepts guard parsing of untrusted mail and
+# GUI error paths; the silent fallback in restore_layout is deliberate.
+ignore = [
+    "DTZ001",  # datetime() without tzinfo
+    "DTZ005",  # datetime.now() without tz
+    "DTZ006",  # datetime.fromtimestamp() without tz
+    "BLE001",  # blind except Exception
+    "S110",    # try-except-pass (intentional settings fallback)
+    "TRY004",  # ValueError for invalid JSON content is deliberate
+]

@@ -10,14 +10,16 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import ClassVar
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import mbox_viewer as M
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
+
+import mbox_viewer as M
 
 APP = QApplication.instance() or QApplication([])
 
@@ -92,7 +94,7 @@ class RecordedDialogs:
 
 class FakeDesktop:
     """Stands in for QDesktopServices so nothing is actually launched."""
-    opened = []
+    opened: ClassVar[list] = []
 
     @staticmethod
     def openUrl(url):

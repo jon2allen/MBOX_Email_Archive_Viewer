@@ -1,37 +1,82 @@
 """Offline, non-destructive MBOX archive browser."""
+import base64
 import hashlib
 import html
 import json
 import mailbox
 import mimetypes
-import tempfile
-from email.message import Message
 import os
 import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
-import base64
 from email import policy
 from email.header import decode_header, make_header
-from email.utils import parsedate_to_datetime, parseaddr
-from functools import lru_cache
+from email.message import Message
+from email.utils import parseaddr, parsedate_to_datetime
+from functools import cache
 from pathlib import Path
 
 import bleach
-from PySide6.QtCore import (Qt, QThread, Signal, QByteArray, QBuffer, QUrl, QTimer, QAbstractTableModel,
-    QCoreApplication, QEvent)
-from PySide6.QtWebEngineCore import (QWebEngineProfile, QWebEnginePage, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
-    QWebEngineUrlRequestInfo, QWebEngineUrlRequestJob, QWebEngineUrlScheme, QWebEngineUrlSchemeHandler)
-from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtGui import QAction, QKeySequence, QDesktopServices
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QBuffer,
+    QByteArray,
+    QCoreApplication,
+    QEvent,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QSplitter, QTreeWidget, QTreeWidgetItem, QTableView,
-    QPushButton, QFileDialog, QMessageBox, QLineEdit, QLabel, QComboBox, QMenu, QHeaderView,
-    QAbstractItemView, QCheckBox, QProgressBar, QTextEdit, QToolBar, QDialog, QDialogButtonBox, QFormLayout, QSizePolicy, QInputDialog, QListWidget, QListWidgetItem)
+from PySide6.QtWebEngineCore import (
+    QWebEnginePage,
+    QWebEngineProfile,
+    QWebEngineSettings,
+    QWebEngineUrlRequestInfo,
+    QWebEngineUrlRequestInterceptor,
+    QWebEngineUrlRequestJob,
+    QWebEngineUrlScheme,
+    QWebEngineUrlSchemeHandler,
+)
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QTableView,
+    QTextEdit,
+    QToolBar,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 VIEW_SCHEME = 'mboxview'
 ALLOWED_SCHEMES = ('data', 'about', VIEW_SCHEME)
@@ -84,7 +129,7 @@ class OfflinePage(QWebEnginePage):
 register_view_scheme()
 
 
-@lru_cache(maxsize=None)
+@cache
 def parsed_date(value):
     """The Date header as an aware datetime, or None when it cannot be read."""
     try:
@@ -94,7 +139,7 @@ def parsed_date(value):
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-@lru_cache(maxsize=None)
+@cache
 def date_key(value):
     dt = parsed_date(value)
     return None if dt is None else dt.timestamp()
@@ -333,8 +378,8 @@ def body_parts(msg):
 
 def clean_html(markup):
     # No remote images, scripts, styles, iframes or active links are loaded.
-    markup = re.sub(r'<(script|style|iframe|object|svg)\b[^>]*>.*?</\1\s*>', '', markup, flags=re.I | re.S)
-    markup = re.sub(r'<(img|link|meta|base)\b[^>]*>', '', markup, flags=re.I | re.S)
+    markup = re.sub(r'<(script|style|iframe|object|svg)\b[^>]*>.*?</\1\s*>', '', markup, flags=re.IGNORECASE | re.DOTALL)
+    markup = re.sub(r'<(img|link|meta|base)\b[^>]*>', '', markup, flags=re.IGNORECASE | re.DOTALL)
     tags = ['p', 'br', 'b', 'strong', 'i', 'em', 'u', 'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'h1', 'h2', 'h3', 'h4', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'hr', 'div', 'span']
     return bleach.clean(markup, tags=tags, attributes={}, strip=True)
 
@@ -1312,7 +1357,7 @@ class Viewer(QMainWindow):
         try:
             os.setxattr(path, 'com.apple.quarantine', value.encode('utf-8'))
         except (AttributeError, OSError):
-            try: subprocess.run(['/usr/bin/xattr', '-w', 'com.apple.quarantine', value, str(path)], capture_output=True, timeout=5)
+            try: subprocess.run(['/usr/bin/xattr', '-w', 'com.apple.quarantine', value, str(path)], capture_output=True, timeout=5, check=False)
             except (OSError, subprocess.SubprocessError): pass
 
     def open_attachment(self):

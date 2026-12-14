@@ -5,9 +5,10 @@ import unittest
 from pathlib import Path
 
 import support
-import mbox_viewer as M
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFileDialog, QInputDialog
+
+import mbox_viewer as M
 
 
 class ViewerTest(unittest.TestCase):
@@ -38,7 +39,7 @@ class ViewerTest(unittest.TestCase):
         support.open_archives(self.window, *paths)
         self.window.tree.setCurrentItem(self.window.tree.topLevelItem(0))
         support.pump(250)
-        return list(self.window.archives)[0]
+        return next(iter(self.window.archives))
 
     def select(self, row=0):
         self.window.table.selectRow(row)
@@ -133,7 +134,7 @@ class ViewerTest(unittest.TestCase):
 
     def test_fragments_are_hidden_and_folded_into_the_parent(self):
         self.open(support.phantom_mbox(self.root / 'phantom.mbox'))
-        path = list(self.window.archives)[0]
+        path = next(iter(self.window.archives))
         self.assertEqual(len(self.window.archives[path]['rows']), 2)
         self.assertEqual(len(self.window.archives[path]['fragments']), 1)
         self.assertEqual(self.window.model.rowCount(), 1)
@@ -173,7 +174,7 @@ class ViewerTest(unittest.TestCase):
         self.assertEqual(extracted.read_bytes(), M.attachment_bytes(part))
         if os.access('/usr/bin/xattr', os.X_OK):
             result = subprocess.run(['/usr/bin/xattr', '-p', 'com.apple.quarantine', str(extracted)],
-                                    capture_output=True, text=True)
+                                    capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, 'quarantine attribute missing')
             self.assertIn('0081;', result.stdout)
 
@@ -192,10 +193,10 @@ class ViewerTest(unittest.TestCase):
         self.window.attach_combo.clear()
         calls = []
         with support.patched(QFileDialog, 'getSaveFileName',
-                             staticmethod(lambda *a, **k: (calls.append(1), ('', ''))[1])):
-            with support.patched(M, 'QDesktopServices', support.FakeDesktop):
-                self.window.open_attachment()
-                self.window.save_attachment()
+                             staticmethod(lambda *a, **k: (calls.append(1), ('', ''))[1])), \
+             support.patched(M, 'QDesktopServices', support.FakeDesktop):
+            self.window.open_attachment()
+            self.window.save_attachment()
         self.assertEqual(calls, [], 'a dialog was opened for an empty selection')
         self.assertNotIn('critical', [entry[0] for entry in self.dialogs.seen])
 
