@@ -294,6 +294,17 @@ class ViewerTest(unittest.TestCase):
         self.assertEqual(manifest.read_bytes(), before, 're-registering rewrote the manifest')
         self.assertEqual(len(self.window.registered_manifests), 1)
 
+    # --- teardown -------------------------------------------------------------
+
+    def test_closing_releases_the_page_before_the_profile(self):
+        self.open(support.simple_mbox(self.root / 'teardown.mbox', 1))
+        self.select(0)
+        self.window.close()
+        support.pump(250)
+        self.assertTrue(self.window.released, 'closeEvent did not release the WebEngine page')
+        with self.assertRaises(RuntimeError):
+            self.window.profile.httpUserAgent()
+
 
 if __name__ == '__main__':
     unittest.main()

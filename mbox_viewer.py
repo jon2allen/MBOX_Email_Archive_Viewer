@@ -21,7 +21,8 @@ from functools import lru_cache
 from pathlib import Path
 
 import bleach
-from PySide6.QtCore import Qt, QThread, Signal, QByteArray, QBuffer, QUrl, QTimer, QAbstractTableModel
+from PySide6.QtCore import (Qt, QThread, Signal, QByteArray, QBuffer, QUrl, QTimer, QAbstractTableModel,
+    QCoreApplication, QEvent)
 from PySide6.QtWebEngineCore import (QWebEngineProfile, QWebEnginePage, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
     QWebEngineUrlRequestInfo, QWebEngineUrlRequestJob, QWebEngineUrlScheme, QWebEngineUrlSchemeHandler)
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -532,6 +533,7 @@ class Viewer(QMainWindow):
         self.worker = None
         self.index_thread = None
         self.index_ready = {}
+        self.released = False
         self.current = None
         self.message = None
         self.attachments = []
@@ -1600,7 +1602,25 @@ class Viewer(QMainWindow):
             self.log(f'Settings not saved: {exc}')
         for name in list(self.floating): self.dock(name)
         for archive in self.archives.values(): archive['box'].close()
+        self.release_webengine()
         event.accept()
+
+    def release_webengine(self):
+        """Delete every page, then the profile that owns them, in that order.
+
+        QtWebEngine warns - and may crash - when a QWebEngineProfile is destroyed
+        while pages still reference it. Parent destruction gives the wrong order
+        here: the profile is created in __init__ and so is among the first
+        children the window deletes, while the pages live inside later children.
+        """
+        if self.released: return
+        self.released = True
+        page = self.viewer.page()
+        if page is not None:
+            page.setParent(None); page.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.profile.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 if __name__ == '__main__':
