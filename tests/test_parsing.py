@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from datetime import datetime
+
 from email import policy as email_policy
 from email.parser import BytesParser
 
@@ -128,6 +130,48 @@ class ArchiveId(Base):
         b = self.dir / 'b.mbox'; b.write_bytes(head + b'X' * 10000 + b'Y' * 10000 + tail)
         self.assertEqual(a.stat().st_size, b.stat().st_size)
         self.assertNotEqual(M.archive_id(a), M.archive_id(b))
+
+
+class DateQuery(unittest.TestCase):
+    def test_text_and_date_terms_are_separated(self):
+        text, bounds = M.parse_date_query('invoice 2024-01')
+        self.assertEqual(text, 'invoice')
+        self.assertEqual(bounds, [(datetime(2024, 1, 1), datetime(2024, 2, 1))])
+
+    def test_year_month_and_day_spans(self):
+        self.assertEqual(M.parse_date_query('2024')[1], [(datetime(2024, 1, 1), datetime(2025, 1, 1))])
+        self.assertEqual(M.parse_date_query('2024-02')[1], [(datetime(2024, 2, 1), datetime(2024, 3, 1))])
+        self.assertEqual(M.parse_date_query('2024-02-15')[1], [(datetime(2024, 2, 15), datetime(2024, 2, 16))])
+
+    def test_december_month_rolls_over_the_year(self):
+        self.assertEqual(M.parse_date_query('2024-12')[1], [(datetime(2024, 12, 1), datetime(2025, 1, 1))])
+
+    def test_range_includes_whole_named_units_and_may_be_open_ended(self):
+        # ..2024-02-01 covers all of 1 Feb, so the span ends on the 2nd
+        self.assertEqual(M.parse_date_query('2024-01-01..2024-02-01')[1],
+                         [(datetime(2024, 1, 1), datetime(2024, 2, 2))])
+        self.assertEqual(M.parse_date_query('..2024-02-01')[1], [(None, datetime(2024, 2, 2))])
+        self.assertEqual(M.parse_date_query('2024-02-01..')[1], [(datetime(2024, 2, 1), None)])
+        # ..2024-02 covers the whole of February
+        self.assertEqual(M.parse_date_query('2024-01..2024-02')[1],
+                         [(datetime(2024, 1, 1), datetime(2024, 3, 1))])
+
+    def test_invalid_iso_stays_free_text(self):
+        self.assertEqual(M.parse_date_query('2024-13'), ('2024-13', []))
+
+    def test_filter_uses_the_date_as_written(self):
+        bounds = M.parse_date_query('2024-01-01')[1]
+        # 23:30 on 1 Jan at -0500 is 2 Jan in UTC; the header says the 1st
+        self.assertTrue(M.date_in_bounds('Mon, 1 Jan 2024 23:30:00 -0500', bounds))
+        self.assertFalse(M.date_in_bounds('Tue, 2 Jan 2024 05:00:00 +0000', bounds))
+
+    def test_unreadable_dates_never_match_a_date_term(self):
+        bounds = M.parse_date_query('2024-01-01')[1]
+        self.assertFalse(M.date_in_bounds('not a real date', bounds))
+        self.assertFalse(M.date_in_bounds('', bounds))
+
+    def test_no_date_terms_match_everything(self):
+        self.assertTrue(M.date_in_bounds('not a real date', []))
 
 
 class SafeFilename(unittest.TestCase):

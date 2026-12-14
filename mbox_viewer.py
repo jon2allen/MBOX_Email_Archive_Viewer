@@ -12,7 +12,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import base64
 from email import policy
 from email.header import decode_header, make_header
@@ -88,12 +88,78 @@ register_view_scheme()
 
 
 @lru_cache(maxsize=None)
-def date_key(value):
+def parsed_date(value):
+    """The Date header as an aware datetime, or None when it cannot be read."""
     try:
         dt = parsedate_to_datetime(value)
-        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
     except (ValueError, TypeError, OverflowError, OSError):
         return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+@lru_cache(maxsize=None)
+def date_key(value):
+    dt = parsed_date(value)
+    return None if dt is None else dt.timestamp()
+
+
+ISO_YEAR = re.compile(r'^(\d{4})$')
+ISO_MONTH = re.compile(r'^(\d{4})-(\d{2})$')
+ISO_DAY = re.compile(r'^(\d{4})-(\d{2})-(\d{2})$')
+
+
+def iso_span(token):
+    """Half-open local-time span for an ISO year, month or day, or None."""
+    try:
+        match = ISO_DAY.match(token)
+        if match:
+            start = datetime(*(int(part) for part in match.groups()))
+            return start, start + timedelta(days=1)
+        match = ISO_MONTH.match(token)
+        if match:
+            year, month = (int(part) for part in match.groups())
+            return datetime(year, month, 1), datetime(year + (month == 12), month % 12 + 1, 1)
+        match = ISO_YEAR.match(token)
+        if match:
+            year = int(match.group(1))
+            return datetime(year, 1, 1), datetime(year + 1, 1, 1)
+    except ValueError:
+        return None
+    return None
+
+
+def parse_date_query(query):
+    """Split a search string into free text and ISO date bounds.
+
+    'invoice 2024-01' filters on the year and month and also requires
+    'invoice' in the headers. A range covers the whole of each named unit, so
+    '2023-06-01..2023-07-01' includes all of 1 July and '2024-01..2024-02'
+    includes all of February.
+    """
+    text, bounds = [], []
+    for token in query.split():
+        if '..' in token:
+            low, _, high = token.partition('..')
+            low_span = iso_span(low) if low else None
+            high_span = iso_span(high) if high else None
+            if low_span or high_span:
+                bounds.append((low_span[0] if low_span else None, high_span[1] if high_span else None))
+                continue
+        span = iso_span(token)
+        if span:
+            bounds.append(span)
+            continue
+        text.append(token)
+    return ' '.join(text), bounds
+
+
+def date_in_bounds(value, bounds):
+    """Compare against the date as written, so a message dated 1 Jan matches 2024-01-01."""
+    if not bounds: return True
+    dt = parsed_date(value)
+    if dt is None: return False
+    local = dt.replace(tzinfo=None)
+    return all((start is None or local >= start) and (end is None or local < end) for start, end in bounds)
 
 def sort_rows(rows, specs):
     rows = list(rows)
@@ -608,7 +674,10 @@ class Viewer(QMainWindow):
         toolbar.addSeparator()
         toolbar.addWidget(QLabel('Search: '))
         self.search = QLineEdit()
-        self.search.setPlaceholderText('Sender, recipient, subject, date (selected archive)')
+        self.search.setPlaceholderText('Sender, recipient, subject, date, or 2024-01 (selected archive)')
+        self.search.setToolTip('One substring over sender, recipient, subject and date.\n'
+                               'An ISO date narrows by day (2024-01-31), month (2024-01), year (2024) '
+                               'or range (2023-06-01..2023-07-01, whole days included); combine with text, all terms must match.')
         self.search.setMinimumWidth(220)
         self.search_timer = QTimer(self); self.search_timer.setSingleShot(True); self.search_timer.setInterval(180)
         self.search_timer.timeout.connect(self.refresh_list)
@@ -874,13 +943,15 @@ class Viewer(QMainWindow):
         if choice:
             path, mode = choice; archive = self.archives.get(path)
             if archive:
-                query = self.search.text().casefold()
+                text_query, date_bounds = parse_date_query(self.search.text())
+                query = text_query.casefold()
                 deleted = self.trash.get(archive['id'], set())
                 fragments = archive.get('fragments', {})
-                body_hits = self.body_match_keys(archive, self.search.text()) if self.body_toggle.isChecked() else None
+                body_hits = self.body_match_keys(archive, text_query) if self.body_toggle.isChecked() else None
                 rows = [(key, sender, recipient, subject, date, attached) for key, sender, recipient, subject, date, attached in archive['rows']
                         if key not in fragments
                         and (str(key) in deleted) == (mode == 'trash')
+                        and date_in_bounds(date, date_bounds)
                         and (query in (sender+' '+recipient+' '+subject+' '+date).casefold() or (body_hits is not None and key in body_hits))]
                 rows = sort_rows(rows, self.sort_specs)
                 self.model.set_rows(rows)

@@ -54,7 +54,19 @@ never written to.
 ## Search
 
 The search box filters the **selected archive** as you type, matching sender,
-recipient, subject and date. Tick **Bodies** to extend it to message bodies:
+recipient, subject and date with one case-insensitive substring; several words
+are matched as a single substring, not as separate terms.
+
+An ISO date token narrows by that date instead: `2024` is the year, `2024-01`
+the month, `2024-01-31` the day, and `2023-06-01..2023-07-01` a range, open
+ended as `..2023-07-01` or `2023-06-01..`. A range includes the whole of each
+named unit, so `..2024-02` covers all of February. Date tokens combine with
+free text (`invoice 2024-01`), and every term must match. Dates are compared as
+written in the header, so a message dated 1 January at 23:00 -0500 counts as
+1 January; messages whose Date header cannot be parsed never match a date
+token. An invalid date such as `2024-13` is treated as plain text.
+
+Tick **Bodies** to extend it to message bodies:
 the first search on an archive builds an SQLite FTS5 index in
 `~/MBOX Email Archive Viewer/search.db`, which takes a pass over the archive
 and is reused afterwards. Body hits are ORed with header matches, and an

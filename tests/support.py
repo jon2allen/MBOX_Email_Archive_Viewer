@@ -183,6 +183,19 @@ def big_html_mbox(path, chars=2_500_000):
     return Path(path)
 
 
+def dated_mbox(path):
+    dates = ['Mon, 31 Dec 2023 23:00:00 +0000', 'Mon, 1 Jan 2024 09:00:00 +0000',
+             'Mon, 1 Jan 2024 18:30:00 +0000', 'Thu, 15 Feb 2024 12:00:00 +0000',
+             'not a real date']
+    Path(path).write_text(''.join(
+        f"From sender@example.com Mon Jan  1 00:00:0{i} 2024\n"
+        f"From: Sender {i} <s{i}@example.com>\nTo: inbox@example.com\nSubject: message {i}\n"
+        f"Date: {date}\nMessage-ID: <dated{i}@example.com>\n"
+        f"MIME-Version: 1.0\nContent-Type: text/plain\n\nbody {i}\n"
+        for i, date in enumerate(dates)), encoding='utf-8')
+    return Path(path)
+
+
 def garbage_mbox(path):
     Path(path).write_bytes(b"\x00\x01\x02 not an mbox at all \xff\xfe\n" * 500)
     return Path(path)

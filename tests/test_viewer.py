@@ -92,6 +92,22 @@ class ViewerTest(unittest.TestCase):
         support.pump(500)
         self.assertEqual(self.window.model.rowCount(), 0)
 
+    def test_date_terms_filter_by_day_month_year_and_range(self):
+        self.open(support.dated_mbox(self.root / 'dated.mbox'))
+        self.assertEqual(self.window.model.rowCount(), 5)
+        for query, expected in [('2024-01-01', 2), ('2024-01', 2), ('2024', 3), ('2023', 1),
+                                ('2024-01-01..2024-02-01', 2), ('2024-03', 0)]:
+            self.window.search.setText(query)
+            self.assertTrue(support.wait_for(lambda n=expected: self.window.model.rowCount() == n, 10),
+                            f'{query!r} left {self.window.model.rowCount()} rows, expected {expected}')
+
+    def test_date_terms_combine_with_free_text(self):
+        self.open(support.dated_mbox(self.root / 'dated2.mbox'))
+        self.window.search.setText('message 2 2024-01')
+        self.assertTrue(support.wait_for(lambda: self.window.model.rowCount() == 1, 10))
+        self.window.search.setText('message 2 2024-02')
+        self.assertTrue(support.wait_for(lambda: self.window.model.rowCount() == 0, 10))
+
     # --- Trash ----------------------------------------------------------------
 
     def test_trash_and_restore_round_trip(self):
