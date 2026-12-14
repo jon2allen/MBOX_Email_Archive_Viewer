@@ -106,10 +106,14 @@ def sort_rows(rows, specs):
             rows.sort(key=lambda r: r[idx] if col == 4 else r[idx].casefold(), reverse=descending)
     return rows
 
-def render_html(msg, mode, headers=False, remote=False):
+def render_html(msg, mode, headers=False, remote=False, extra=''):
     plain, rich, _ = body_parts(msg)
+    if extra:
+        plain = (plain + '\n' + extra).strip('\n')
+        if rich: rich = rich + '<pre>' + html.escape(extra) + '</pre>'
     if mode == 'View Source':
-        content = '<pre>'+html.escape(msg.as_string(policy=policy.default))+'</pre>'
+        source = msg.as_string(policy=policy.default) + (('\n' + extra) if extra else '')
+        content = '<pre>'+html.escape(source)+'</pre>'
     elif mode == 'Plain Text' or not rich:
         content = '<pre>'+html.escape(plain or plain_from_html(rich))+'</pre>'
     else:
@@ -267,6 +271,23 @@ def archive_id(path):
     return digest.hexdigest()
 
 
+def fold_fragments(rows):
+    """Map keys of headerless pseudo-messages onto the message that preceded them.
+
+    An mbox body containing an unescaped "From " line is split by the parser
+    into a phantom message. Those have no From, Subject or Date at all.
+    """
+    fragments = {}
+    parent = None
+    for row in rows:
+        key, sender, recipient, subject, date, attached = row
+        if sender or subject or date:
+            parent = key
+        elif parent is not None:
+            fragments[key] = parent
+    return fragments
+
+
 class ScanThread(QThread):
     finished_scan = Signal(str, str, object)
     failed = Signal(str, str)
@@ -409,6 +430,7 @@ class Viewer(QMainWindow):
         self.current = None
         self.message = None
         self.attachments = []
+        self.current_extra = ''
         self.build_ui()
         self.restore_layout()
         QTimer.singleShot(0, self.resize_columns)
@@ -708,7 +730,7 @@ class Viewer(QMainWindow):
         self.scan_progress_bar.setVisible(False)
         try:
             box = mailbox.mbox(path, create=False)
-            self.archives[path] = {'id': ident, 'rows': rows, 'box': box}
+            self.archives[path] = {'id': ident, 'rows': rows, 'box': box, 'fragments': fold_fragments(rows)}
             item = QTreeWidgetItem(self.tree, [Path(path).name]); item.setData(0, Qt.UserRole, (path, 'inbox'))
             inbox = QTreeWidgetItem(item, ['All Emails']); inbox.setData(0, Qt.UserRole, (path, 'inbox'))
             trash_item = QTreeWidgetItem(item, ['Trash']); trash_item.setData(0, Qt.UserRole, (path, 'trash'))
@@ -719,7 +741,9 @@ class Viewer(QMainWindow):
                 self.save_state()
             item.setExpanded(True)
             if not self.tree.selectedItems(): self.tree.setCurrentItem(item)
-            self.log(f'Indexed {len(rows):,} messages from {Path(path).name}.')
+            folded = len(self.archives[path]['fragments'])
+            self.log(f'Indexed {len(rows) - folded:,} messages from {Path(path).name}.'
+                     + (f' Folded {folded:,} unescaped "From " line(s) back into their parent message.' if folded else ''))
             if not rows:
                 QMessageBox.warning(self, 'No messages found',
                     f'{Path(path).name} was opened but contains no messages.\n\n'
@@ -742,7 +766,7 @@ class Viewer(QMainWindow):
 
     def refresh_list(self, *_):
         self.table.blockSignals(True); self.model.set_rows([])
-        self.current = None; self.message = None; self.attachments = []
+        self.current = None; self.message = None; self.attachments = []; self.current_extra = ''
         self.remote = False; self.interceptor.allow_images = False
         self.privacy_label.setText('External content blocked for privacy.')
         self.viewer.stop()
@@ -754,7 +778,8 @@ class Viewer(QMainWindow):
             if archive:
                 query = self.search.text().casefold()
                 deleted = self.trash.get(archive['id'], set())
-                rows = [(key, sender, recipient, subject, date, attached) for key, sender, recipient, subject, date, attached in archive['rows'] if (str(key) in deleted) == (mode == 'trash') and query in (sender+' '+recipient+' '+subject+' '+date).casefold()]
+                fragments = archive.get('fragments', {})
+                rows = [(key, sender, recipient, subject, date, attached) for key, sender, recipient, subject, date, attached in archive['rows'] if key not in fragments and (str(key) in deleted) == (mode == 'trash') and query in (sender+' '+recipient+' '+subject+' '+date).casefold()]
                 rows = sort_rows(rows, self.sort_specs)
                 self.model.set_rows(rows)
                 self.log(f'{len(rows):,} messages shown · {Path(path).name} · {mode}')
@@ -771,6 +796,7 @@ class Viewer(QMainWindow):
             msg = self.archives[path]['box'].get_message(key)
             if msg is None: return
             self.current = (path, key); self.message = msg
+            self.current_extra = self.fragment_text(path, key)
             self.remote = self.sender_address() in self.trusted and bool(self.sender_address())
             plain, rich, self.attachments = body_parts(msg)
             subject = decode(msg.get('Subject'))
@@ -962,7 +988,7 @@ class Viewer(QMainWindow):
         self.log(f'Closed archive: {Path(path).name}. File and Trash records retained.')
 
     def update_counts(self, path):
-        a = self.archives[path]; item = a['item']; total = len(a['rows'])
+        a = self.archives[path]; item = a['item']; total = len(a['rows']) - len(a.get('fragments', {}))
         deleted = self.trash.get(a['id'], set()); n = sum(str(r[0]) in deleted for r in a['rows'])
         item.setText(0, Path(path).name + (' [Managed]' if managed(path) else ' [Read-only]'))
         item.child(0).setText(0, f'All Emails ({total-n:,})'); item.child(1).setText(0, f'Trash ({n:,})')
@@ -1034,11 +1060,31 @@ class Viewer(QMainWindow):
             self.log(f'Saved attachment: {path}')
         except Exception as exc: QMessageBox.critical(self, 'Save failed', str(exc))
 
+    def fragment_text(self, path, key):
+        """Text of any unescaped-From fragments that belong to this message."""
+        archive = self.archives.get(path) or {}
+        box = archive.get('box')
+        if box is None: return ''
+        pieces = []
+        for frag_key, parent in archive.get('fragments', {}).items():
+            if parent != key: continue
+            try: frag = box.get_message(frag_key)
+            except Exception: frag = None
+            if frag is None: continue
+            head = frag.get_unixfrom() or ''
+            body = frag.get_payload()
+            if not isinstance(body, str): body = ''
+            text = (head + '\n' + body).strip('\n')
+            if text: pieces.append(text)
+        return '\n'.join(pieces)
+
     def message_text(self):
         if self.message is None: return ''
         plain, rich, _ = body_parts(self.message)
         headers = '\n'.join(f'{h}: {decode(self.message.get(h))}' for h in ('From', 'To', 'Date', 'Subject'))
-        return headers+'\n\n'+(plain or plain_from_html(rich))
+        body = plain or plain_from_html(rich)
+        if self.current_extra: body = (body + '\n' + self.current_extra).strip('\n')
+        return headers+'\n\n'+body
 
     def export_message(self):
         if not self.current: return
@@ -1102,7 +1148,7 @@ class Viewer(QMainWindow):
             self.interceptor.allow_images = self.remote
             self.privacy_label.setText('Remote images allowed for this message.' if self.remote else 'External content blocked for privacy.')
             self.image_button.setText('Block Images' if self.remote else 'Load Images')
-            self.viewer.setUrl(self.handler.put(f'm{self.render_generation}', render_html(self.message, self.mode.currentText(), remote=self.remote)))
+            self.viewer.setUrl(self.handler.put(f'm{self.render_generation}', render_html(self.message, self.mode.currentText(), remote=self.remote, extra=self.current_extra)))
 
     def loaded_message(self, ok):
         if not ok: return
@@ -1204,7 +1250,7 @@ class Viewer(QMainWindow):
             if ok: page.printToPdf(finish)
             else: finish(QByteArray())
         page.loadFinished.connect(loaded)
-        page.setUrl(self.handler.put(f'p{id(page)}', render_html(self.message, self.mode.currentText(), True)))
+        page.setUrl(self.handler.put(f'p{id(page)}', render_html(self.message, self.mode.currentText(), True, extra=self.current_extra)))
 
     def print_message(self):
         if self.message is None: return
@@ -1217,7 +1263,7 @@ class Viewer(QMainWindow):
             if not ok: QMessageBox.warning(self, 'Print', 'Printing failed.')
         view.printFinished.connect(done)
         view.loadFinished.connect(lambda ok: getattr(view, "print_", getattr(view, "print", None))(printer) if ok else done(False))
-        view.setUrl(self.handler.put(f'p{id(view)}', render_html(self.message, self.mode.currentText(), True)))
+        view.setUrl(self.handler.put(f'p{id(view)}', render_html(self.message, self.mode.currentText(), True, extra=self.current_extra)))
 
     def export_cleaned(self):
         choice = self.selected_archive()
