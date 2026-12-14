@@ -5,13 +5,13 @@ import json
 import mailbox
 import mimetypes
 import tempfile
-from email.parser import BytesParser
 from email.message import Message
 import os
 import re
 import sqlite3
 import subprocess
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 import base64
 from email import policy
@@ -201,8 +201,8 @@ APP = 'MBOX Email Archive Viewer'
 DATA_DIR = Path.home() / APP
 LEGACY_STATE = Path.home() / '.mbox_email_archive_viewer.json'
 STATE = DATA_DIR / LEGACY_STATE.name
-MANAGED = DATA_DIR / 'Managed Archives'
 SEARCH_DB = DATA_DIR / 'search.db'
+MANIFEST_FORMAT = 'mbox-viewer-registration/1'
 
 def migrate_settings():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -225,10 +225,61 @@ def migrate_settings():
         Path(temp).unlink(missing_ok=True)
 
 
-def managed(path):
-    return Path(path).resolve().parent == MANAGED.resolve()
+def manifest_file(path):
+    """Sidecar registration stored beside the archive it describes."""
+    return Path(str(Path(path)) + '.json')
 
-def fingerprint(msg):
+
+def read_manifest(manifest_path):
+    """Parsed registration, or None when the file is missing or not ours."""
+    try:
+        data = json.loads(Path(manifest_path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get('format') != MANIFEST_FORMAT:
+        return None
+    return data
+
+
+def write_manifest(manifest_path, data):
+    target = Path(manifest_path)
+    temp = Path(str(target) + '.tmp')
+    temp.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    os.replace(temp, target)
+
+
+def resolve_manifest(manifest_path):
+    """(archive path or None, registration) for a manifest file on disk.
+
+    The sibling file wins so an archive and its registration can be moved
+    together; the recorded location is the fallback.
+    """
+    data = read_manifest(manifest_path)
+    if data is None:
+        return None, None
+    name = str(data.get('archive') or '')
+    candidates = [Path(manifest_path).parent / name] if name else []
+    if data.get('registered_path'):
+        candidates.append(Path(str(data['registered_path'])))
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate.resolve()), data
+        except OSError:
+            continue
+    return None, data
+
+
+def archive_key(path):
+    """Identity for an archive with no registration: its location, never its content."""
+    return 'path:' + hashlib.sha256(str(Path(path).resolve()).encode('utf-8')).hexdigest()[:24]
+
+def message_mark(msg):
+    """Stable per-message identity used for Trash records.
+
+    Message-ID when present, otherwise a digest of the headers and payloads,
+    so a record survives the archive being re-saved or moved.
+    """
     mid = str(msg.get('Message-ID', '')).strip()
     if mid: return 'id:' + mid
     h = hashlib.sha256()
@@ -238,16 +289,7 @@ def fingerprint(msg):
         if not part.is_multipart():
             h.update(part.get_content_type().encode() + b'\0')
             h.update(part.get_payload(decode=True) or b'')
-    return h.hexdigest()
-
-def read_import(path):
-    if Path(path).suffix.lower() == '.eml':
-        yield BytesParser(policy=policy.compat32).parsebytes(Path(path).read_bytes())
-    else:
-        box = mailbox.mbox(path, create=False)
-        try:
-            for key in box.iterkeys(): yield box.get_message(key)
-        finally: box.close()
+    return 'sha:' + h.hexdigest()[:32]
 
 
 def decode(value):
@@ -328,17 +370,6 @@ def attachment_bytes(part):
     return b''
 
 
-def archive_id(path):
-    p = Path(path)
-    size = p.stat().st_size
-    digest = hashlib.sha256(str(size).encode('ascii'))
-    with p.open('rb') as stream:
-        for offset in (0, max(0, size // 2 - 2048), max(0, size - 4096)):
-            stream.seek(offset)
-            digest.update(stream.read(4096))
-    return digest.hexdigest()
-
-
 def fold_fragments(rows):
     """Map keys of headerless pseudo-messages onto the message that preceded them.
 
@@ -348,7 +379,7 @@ def fold_fragments(rows):
     fragments = {}
     parent = None
     for row in rows:
-        key, sender, recipient, subject, date, attached = row
+        key, sender, recipient, subject, date = row[:5]
         if sender or subject or date:
             parent = key
         elif parent is not None:
@@ -364,7 +395,7 @@ class ScanThread(QThread):
         super().__init__(); self.path = path
     def run(self):
         try:
-            ident = archive_id(self.path)
+            ident = archive_key(self.path)
             box = mailbox.mbox(self.path, create=False)
             rows = []
             try:
@@ -372,7 +403,7 @@ class ScanThread(QThread):
                 for done, key in enumerate(box.iterkeys(), 1):
                     msg = box.get_message(key)
                     if msg is None: continue
-                    rows.append((key, decode(msg.get('From')), decode(msg.get('To')), decode(msg.get('Subject')), decode(msg.get('Date')), any(p.get_filename() for p in msg.walk())))
+                    rows.append((key, decode(msg.get('From')), decode(msg.get('To')), decode(msg.get('Subject')), decode(msg.get('Date')), any(p.get_filename() for p in msg.walk()), message_mark(msg)))
                     if done % 500 == 0: self.progress.emit(self.path, done, total)
             finally:
                 box.close()
@@ -417,46 +448,6 @@ class IndexThread(QThread):
             self.finished_index.emit(self.archive)
         except Exception as exc:
             self.failed.emit(self.archive, str(exc))
-
-
-class ImportThread(QThread):
-    """Builds the replacement managed archive in a temp file, off the UI thread."""
-    built = Signal(str, object)
-    failed = Signal(str)
-    def __init__(self, destination, sources, deleted_keys):
-        super().__init__()
-        self.destination = destination
-        self.sources = list(sources)
-        self.deleted = set(deleted_keys)
-    def run(self):
-        temp = None
-        try:
-            fd, temp = tempfile.mkstemp(dir=MANAGED, suffix='.partial'); os.close(fd)
-            out = mailbox.mbox(temp, create=False)
-            seen = set(); remapped = set(); added = skipped = 0; errors = []
-            try:
-                if Path(self.destination).exists():
-                    src = mailbox.mbox(self.destination, create=False)
-                    try:
-                        for key in src.iterkeys():
-                            msg = src.get_message(key); newkey = out.add(msg); seen.add(fingerprint(msg))
-                            if str(key) in self.deleted: remapped.add(str(newkey))
-                    finally: src.close()
-                for source in self.sources:
-                    try:
-                        for msg in read_import(source):
-                            mark = fingerprint(msg)
-                            if mark in seen: skipped += 1; continue
-                            out.add(msg); seen.add(mark); added += 1
-                    except Exception as exc: errors.append(f'{source}: {exc}')
-                out.flush()
-            finally: out.close()
-            built = temp; temp = None
-            self.built.emit(built, {'added': added, 'skipped': skipped, 'errors': errors, 'deleted': remapped})
-        except Exception as exc:
-            self.failed.emit(str(exc))
-        finally:
-            if temp and Path(temp).exists(): Path(temp).unlink(missing_ok=True)
 
 
 class Floating(QDialog):
@@ -510,14 +501,21 @@ class MessageModel(QAbstractTableModel):
     def key_at(self, row):
         return self.rows[row][0]
 
+    def mark_at(self, row):
+        return self.rows[row][6]
+
 
 class Viewer(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(APP + ' v1.4.2')
+        self.setWindowTitle(APP + ' v2.0.0')
         self.resize(1250, 760)
         self.archives = {}  # path: {id, rows, box}
         self.closed_archives = set()
+        self.registrations = {}  # archive path: registration read from its manifest
+        self.registered_manifests = []  # manifest files remembered in settings
+        self.registering = set()  # archives being registered by the current scan
+        self.pending = []
         self.trash = self.load_state()
         self.sort_specs = [(2, True)]
         self.print_jobs = []
@@ -532,7 +530,6 @@ class Viewer(QMainWindow):
         self.interceptor = OfflineInterceptor(self.profile)
         self.profile.setUrlRequestInterceptor(self.interceptor)
         self.worker = None
-        self.import_thread = None
         self.index_thread = None
         self.index_ready = {}
         self.current = None
@@ -542,13 +539,16 @@ class Viewer(QMainWindow):
         self.build_ui()
         self.restore_layout()
         QTimer.singleShot(0, self.resize_columns)
-        QTimer.singleShot(0, self.load_managed)
+        QTimer.singleShot(0, self.load_library)
 
     def load_state(self):
         try:
             data = json.loads(STATE.read_text(encoding='utf-8'))
             self.closed_archives = {str(Path(p).resolve()) for p in data.get('closed_archives', []) if isinstance(p, str)}
-            return {k: set(v) for k, v in data.get('trash', {}).items()}
+            self.registered_manifests = [str(p) for p in data.get('registrations', []) if isinstance(p, str)]
+            trash = {k: {m for m in v if isinstance(m, str) and m.startswith(('id:', 'sha:'))}
+                     for k, v in data.get('trash', {}).items()}
+            return {k: v for k, v in trash.items() if v}
         except Exception: return {}
 
     def save_state(self):
@@ -561,6 +561,7 @@ class Viewer(QMainWindow):
             'column_widths': [self.table.columnWidth(i) for i in range(5)],
             'trash': {k: sorted(v) for k, v in self.trash.items()},
             'closed_archives': sorted(self.closed_archives),
+            'registrations': sorted(self.registered_manifests),
             'workspace': self.workspace_state(),
             'window_geometry': bytes(self.saveGeometry().toBase64()).decode('ascii'),
         }
@@ -664,7 +665,7 @@ class Viewer(QMainWindow):
         toolbar.setObjectName('ActionsToolbar')
         toolbar.setMovable(True)
         self.addToolBar(Qt.TopToolBarArea, toolbar)
-        for label, handler in [('Open MBOX(s)', self.open_files), ('Import Emails / MBOX Archives...', self.import_emails), ('Move to Trash', self.move_to_trash),
+        for label, handler in [('Open MBOX(s)', self.open_files), ('Register Archive...', self.register_archive), ('Move to Trash', self.move_to_trash),
                                ('Restore', self.restore), ('Export MBOX (Exclude Trash)', self.export_cleaned),
                                ('Export email', self.export_message), ('Print', self.print_message)]:
             action = toolbar.addAction(label)
@@ -781,9 +782,17 @@ class Viewer(QMainWindow):
         menu = self.menuBar().addMenu('File')
         shortcuts = {'Open MBOX(s)': QKeySequence.StandardKey.Open,
                      'Export selected email': QKeySequence.StandardKey.Save}
-        for label, handler in [('Open MBOX(s)', self.open_files), ('Open Managed Archive...', self.open_managed_archives), ('Import Emails / MBOX Archives...', self.import_emails),
-                               ('Export MBOX (Exclude Trash)', self.export_cleaned),
-                               ('Export selected email', self.export_message)]:
+        for entry in [('Open MBOX(s)', self.open_files), None,
+                      ('Register Archive...', self.register_archive),
+                      ('Open Registered Archive...', self.open_registered),
+                      ('Verify Registrations...', self.verify_registrations),
+                      ('Forget Registration...', self.forget_registration),
+                      ('Reveal Library Folder', self.reveal_library), None,
+                      ('Export MBOX (Exclude Trash)', self.export_cleaned),
+                      ('Export selected email', self.export_message)]:
+            if entry is None:
+                menu.addSeparator(); continue
+            label, handler = entry
             action = QAction(label, self)
             if label in shortcuts: action.setShortcut(shortcuts[label])
             action.triggered.connect(handler)
@@ -811,7 +820,6 @@ class Viewer(QMainWindow):
         settings = self.menuBar().addMenu('Settings')
         settings.addAction('Manage Trusted Senders', self.manage_trusted)
         settings.addAction('Open Settings File Location', self.open_settings)
-        menu.addAction('Open Managed Archives Folder', self.open_managed)
         self.update_actions()
         self.fit_timer = QTimer(self); self.fit_timer.setSingleShot(True); self.fit_timer.timeout.connect(self.apply_fit)
         self.log('Ready - original archives are never modified.')
@@ -844,12 +852,21 @@ class Viewer(QMainWindow):
     def scanned(self, path, ident, rows):
         self.scan_progress_bar.setVisible(False)
         try:
+            registration = read_manifest(manifest_file(path))
+            if registration and registration.get('id'):
+                ident = registration['id']
             box = mailbox.mbox(path, create=False)
             self.archives[path] = {'id': ident, 'rows': rows, 'box': box, 'fragments': fold_fragments(rows)}
+            if registration:
+                self.registrations[path] = registration
+                self.trash[ident] = set(registration.get('trash') or [])
             item = QTreeWidgetItem(self.tree, [Path(path).name]); item.setData(0, Qt.UserRole, (path, 'inbox'))
             inbox = QTreeWidgetItem(item, ['All Emails']); inbox.setData(0, Qt.UserRole, (path, 'inbox'))
             trash_item = QTreeWidgetItem(item, ['Trash']); trash_item.setData(0, Qt.UserRole, (path, 'trash'))
             self.archives[path]['item'] = item
+            if path in self.registering:
+                self.registering.discard(path)
+                self.write_registration(path)
             self.update_counts(path)
             if path in self.closed_archives:
                 self.closed_archives.discard(path)
@@ -872,6 +889,7 @@ class Viewer(QMainWindow):
 
     def scan_failed(self, path, error):
         self.scan_progress_bar.setVisible(False)
+        self.registering.discard(path)
         QMessageBox.warning(self, 'MBOX indexing failed', f'{path}\n\n{error}')
         self.scan_next()
 
@@ -948,11 +966,11 @@ class Viewer(QMainWindow):
                 deleted = self.trash.get(archive['id'], set())
                 fragments = archive.get('fragments', {})
                 body_hits = self.body_match_keys(archive, text_query) if self.body_toggle.isChecked() else None
-                rows = [(key, sender, recipient, subject, date, attached) for key, sender, recipient, subject, date, attached in archive['rows']
-                        if key not in fragments
-                        and (str(key) in deleted) == (mode == 'trash')
-                        and date_in_bounds(date, date_bounds)
-                        and (query in (sender+' '+recipient+' '+subject+' '+date).casefold() or (body_hits is not None and key in body_hits))]
+                rows = [row for row in archive['rows']
+                        if row[0] not in fragments
+                        and (row[6] in deleted) == (mode == 'trash')
+                        and date_in_bounds(row[4], date_bounds)
+                        and (query in ' '.join(row[1:5]).casefold() or (body_hits is not None and row[0] in body_hits))]
                 rows = sort_rows(rows, self.sort_specs)
                 self.model.set_rows(rows)
                 self.log(f'{len(rows):,} messages shown · {Path(path).name} · {mode}')
@@ -984,8 +1002,6 @@ class Viewer(QMainWindow):
     def busy(self):
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.information(self, 'Indexing', 'Please wait for indexing to finish.'); return True
-        if self.import_thread is not None and self.import_thread.isRunning():
-            QMessageBox.information(self, 'Importing', 'Please wait for the import to finish.'); return True
         if self.index_thread is not None and self.index_thread.isRunning():
             QMessageBox.information(self, 'Indexing', 'Please wait for body indexing to finish.'); return True
         return False
@@ -994,38 +1010,78 @@ class Viewer(QMainWindow):
         self.save_state()
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(STATE.parent)))
 
-    def open_managed(self):
-        MANAGED.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(MANAGED)))
+    def reveal_library(self):
+        """Show the folder holding the selected or first registered archive."""
+        choice = self.selected_archive()
+        candidates = ([choice[0]] if choice else []) + sorted(self.registrations)
+        for path in candidates:
+            folder = Path(path).parent
+            if folder.is_dir():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+                return
+        QMessageBox.information(self, 'Library folder',
+                                'No registered archives yet.\n\nUse File > Register Archive... to add one in place.')
 
-    def load_managed(self):
+    def load_library(self):
+        """Reopen the archives registered in settings. Nothing is copied."""
         if self.busy(): return
-        self.pending = [str(p.resolve()) for p in MANAGED.glob('*.mbox') if str(p.resolve()) not in self.archives and str(p.resolve()) not in self.closed_archives]
+        wanted, missing = [], []
+        for raw in self.registered_manifests:
+            archive, data = resolve_manifest(raw)
+            if archive is None:
+                missing.append(str((data or {}).get('archive') or Path(raw).name)); continue
+            if archive in self.archives or archive in self.closed_archives: continue
+            wanted.append(archive)
+        if missing:
+            self.log('Registered but not readable now (drive unmounted?): ' + ', '.join(sorted(set(missing))))
+        self.pending = wanted
         if self.pending: self.scan_next()
 
-    def open_managed_archives(self):
+    def registered_entries(self):
+        """(label, archive path or None, registration) per remembered manifest."""
+        entries = []
+        for raw in sorted(self.registered_manifests, key=str.casefold):
+            archive, data = resolve_manifest(raw)
+            data = data or {}
+            name = str(data.get('archive') or Path(raw).name)
+            if data:
+                detail = f'{int(data.get("message_count") or 0):,} emails'
+                span = ' to '.join(x for x in (data.get('first_date'), data.get('last_date')) if x)
+                if span: detail += f', {span}'
+            else:
+                detail = 'unreadable registration'
+            entries.append((raw, name, detail, archive, data))
+        return entries
+
+    def open_registered(self):
         if self.busy(): return
-        paths = sorted({str(p.resolve()) for p in MANAGED.glob('*.mbox')
-                        if p.is_file() and managed(p) and str(p.resolve()) not in self.archives},
-                       key=lambda p: Path(p).name.casefold())
-        if not paths:
-            QMessageBox.information(self, 'Open Managed Archive', 'No closed managed archives are available.'); return
+        rows = []
+        for _, name, detail, archive, _ in self.registered_entries():
+            if archive is None: rows.append((f'{name} - not readable now - {detail}', None))
+            elif archive in self.archives: rows.append((f'{name} - {detail} - already open', None))
+            else: rows.append((f'{name} - {detail} - {Path(archive).parent}', archive))
+        if not rows:
+            QMessageBox.information(self, 'Registered archives',
+                                    'Nothing is registered yet.\n\nUse File > Register Archive... to add an archive in place.')
+            return
         dialog = QDialog(self)
-        dialog.setWindowTitle('Open Managed Archive')
-        dialog.resize(500, 360)
+        dialog.setWindowTitle('Open Registered Archive')
+        dialog.resize(680, 360)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel('Select the managed archives you wish to reopen.'))
+        layout.addWidget(QLabel('Select the registered archives you wish to open.'))
         choices = QListWidget(dialog)
-        for path in paths:
-            item = QListWidgetItem(Path(path).name, choices)
-            item.setData(Qt.UserRole, path)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Unchecked)
+        for label, archive in rows:
+            item = QListWidgetItem(label, choices)
+            item.setData(Qt.UserRole, archive)
+            if archive is not None:
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Unchecked)
         layout.addWidget(choices)
         controls = QHBoxLayout()
         for label, state in [('Select All', Qt.Checked), ('Deselect All', Qt.Unchecked)]:
             button = QPushButton(label)
-            button.clicked.connect(lambda checked=False, state=state: [choices.item(i).setCheckState(state) for i in range(choices.count())])
+            button.clicked.connect(lambda checked=False, state=state: [
+                choices.item(i).setCheckState(state) for i in range(choices.count()) if choices.item(i).data(Qt.UserRole)])
             controls.addWidget(button)
         controls.addStretch()
         layout.addLayout(controls)
@@ -1043,96 +1099,153 @@ class Viewer(QMainWindow):
             self.pending = selected_paths()
             if self.pending: self.scan_next()
 
-    def import_emails(self):
-        self.import_into()
-
-    def import_into(self, destination=None):
+    def verify_registrations(self):
+        """Compare every registration with the file on disk. Reads nothing from the archives."""
         if self.busy(): return
-        paths, _ = QFileDialog.getOpenFileNames(self, 'Import emails', '', 'Email archives (*.eml *.mbox *.mbx)')
-        if not paths: return
-        MANAGED.mkdir(parents=True, exist_ok=True)
-        if destination is not None:
-            dest = Path(destination)
-            if not managed(dest) or not dest.is_file():
-                QMessageBox.warning(self, 'Invalid destination', 'Select an existing managed archive.'); return
-        else:
-            existing = sorted(MANAGED.glob('*.mbox'))
-            choice, ok = QInputDialog.getItem(self, 'Destination', 'Managed archive:', ['Create new archive'] + [p.name for p in existing], 0, False)
-            if not ok: return
-            if choice == 'Create new archive':
-                name, ok = QInputDialog.getText(self, 'New archive', 'Archive name:')
-                if not ok or not name.strip(): return
-                dest = MANAGED / (safe_filename(Path(name).stem) + '.mbox')
-                if dest.exists(): QMessageBox.warning(self, 'Archive exists', 'Choose the existing archive instead.'); return
-            else: dest = MANAGED / choice
-        if not managed(dest) or dest.is_symlink() or any(Path(p).resolve() == dest.resolve() for p in paths):
-            QMessageBox.warning(self, 'Invalid destination', 'Cannot import an archive into itself or outside managed storage.'); return
-        path = str(dest.resolve())
-        deleted = set(self.trash.get(archive_id(path), set())) if dest.exists() else set()
-        self.import_thread = ImportThread(path, paths, deleted)
-        self.import_thread.built.connect(lambda temp, result: self.import_built(path, dest, temp, result))
-        self.import_thread.failed.connect(lambda message: self.import_failed(message))
-        self.scan_progress_bar.setRange(0, 0)
-        self.scan_progress_bar.setVisible(True)
-        self.status.setText(f'Importing into {dest.name} - please wait...')
-        self.import_thread.start()
+        if not self.registered_manifests:
+            QMessageBox.information(self, 'Verify registrations',
+                                    'Nothing is registered yet.\n\nUse File > Register Archive... to add an archive in place.')
+            return
+        lines = []
+        for raw, name, _, archive, data in self.registered_entries():
+            if not data:
+                lines.append(f'{name}: registration unreadable ({raw})'); continue
+            count = f'{int(data.get("message_count") or 0):,} emails at registration'
+            if archive is None:
+                lines.append(f'{name}: missing - not readable from here (drive unmounted?) - {count}'); continue
+            try: st = Path(archive).stat()
+            except OSError as exc:
+                lines.append(f'{name}: missing - {exc} - {count}'); continue
+            if st.st_size != data.get('size') or st.st_mtime_ns != data.get('mtime_ns'):
+                lines.append(f'{name}: changed on disk since registration - {count} (open it to refresh)')
+            else:
+                lines.append(f'{name}: unchanged - {count}')
+        QMessageBox.information(self, 'Verify registrations', '\n'.join(lines))
 
-    def import_progress_done(self):
-        self.scan_progress_bar.setVisible(False)
-
-    def import_failed(self, message):
-        self.import_progress_done()
-        QMessageBox.critical(self, 'Import failed', message)
-
-    def import_built(self, path, dest, temp, result):
-        self.import_progress_done()
-        added, skipped, errors = result['added'], result['skipped'], result['errors']
-        summary = f'{added:,} new emails; {skipped:,} duplicates skipped; {len(errors)} source errors.'
-        if errors: summary += '\n' + '\n'.join(errors)
-        old = self.archives.get(path)
-        if not added:
-            Path(temp).unlink(missing_ok=True)
-            self.log(summary)
-            QMessageBox.information(self, 'Nothing imported', summary); return
-        if QMessageBox.question(self, 'Confirm import', summary + f'\n\nImport into {dest.name}? Original sources remain unchanged.') != QMessageBox.Yes:
-            Path(temp).unlink(missing_ok=True)
-            self.log(summary); return
-        if old: old['box'].close()
-        try: os.replace(temp, path)
-        except Exception as exc:
-            if old: old['box'] = mailbox.mbox(path, create=False)
-            Path(temp).unlink(missing_ok=True)
-            QMessageBox.critical(self, 'Import failed', str(exc)); return
-        self.trash[archive_id(path)] = result['deleted']
-        if old:
-            self.archives.pop(path); self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(old['item']))
+    def forget_registration(self):
+        if self.busy(): return
+        if not self.registered_manifests:
+            QMessageBox.information(self, 'Forget registration',
+                                    'Nothing is registered yet.\n\nUse File > Register Archive... to add an archive in place.')
+            return
+        pairs = [(f'{name}  -  {raw}', raw) for raw, name, _, _, _ in self.registered_entries()]
+        choice, ok = QInputDialog.getItem(self, 'Forget registration', 'Registration to remove:',
+                                          [label for label, _ in pairs], 0, False)
+        if not ok: return
+        raw = dict(pairs)[choice]
+        if QMessageBox.question(self, 'Forget registration',
+                f'Forget {Path(raw).name}?\n\nThe registration file will be deleted:\n{raw}\n\n'
+                'The archive itself is never touched.') != QMessageBox.Yes: return
+        try: Path(raw).unlink(missing_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, 'Forget registration', f'Could not delete {raw}\n\n{exc}'); return
+        self.registered_manifests = [p for p in self.registered_manifests if p != raw]
+        for path in [p for p in self.registrations if str(manifest_file(p)) == raw]:
+            self.registrations.pop(path, None)
+            self.update_counts(path)
         self.save_state()
-        self.pending = [path]; self.scan_next()
-        self.log('Import complete: ' + summary)
-        QMessageBox.information(self, 'Import complete', summary)
+        self.log(f'Forgot registration: {raw}')
+
+    def register_archive(self):
+        if self.busy(): return
+        chosen, _ = QFileDialog.getOpenFileNames(self, 'Register archive', '', 'Email archives (*.mbox *.mbx);;All files (*)')
+        if chosen: self.register_paths(chosen)
+
+    def register_paths(self, paths):
+        """Add existing archives to the library where they already live. Copies nothing."""
+        queued = 0
+        for raw in paths:
+            path = str(Path(raw).resolve())
+            if not Path(path).is_file():
+                QMessageBox.warning(self, 'Register archive', f'{path}\n\nNot found.'); continue
+            if path in self.registrations or str(manifest_file(path)) in self.registered_manifests:
+                self.log(f'Already registered: {Path(path).name}'); continue
+            if path in self.archives:
+                if self.write_registration(path): queued += 1
+                self.update_counts(path)
+                continue
+            self.registering.add(path)
+            if path not in self.pending: self.pending.append(path)
+            queued += 1
+        if queued and not (self.worker is not None and self.worker.isRunning()):
+            self.scan_next()
+
+    def write_registration(self, path):
+        """Record this archive's location and metadata beside it. Copies nothing."""
+        archive = self.archives.get(path)
+        if archive is None: return None
+        target = manifest_file(path)
+        previous = read_manifest(target) or {}
+        ident = previous.get('id')
+        if not ident:
+            ident = uuid.uuid4().hex
+            self.trash[ident] = self.trash.pop(archive['id'], set())
+            self.index_ready.pop(archive['id'], None)
+            archive['id'] = ident
+        stamps = [stamp for stamp in (date_key(row[4]) for row in archive['rows']) if stamp is not None]
+        try:
+            info = Path(path).stat(); size, mtime_ns = info.st_size, info.st_mtime_ns
+        except OSError:
+            size, mtime_ns = 0, 0
+        now = datetime.now().isoformat(timespec='seconds')
+        data = {
+            'format': MANIFEST_FORMAT,
+            'id': ident,
+            'archive': Path(path).name,
+            'registered_path': str(path),
+            'notes': previous.get('notes', ''),
+            'registered_at': previous.get('registered_at') or now,
+            'verified_at': now,
+            'size': size,
+            'mtime_ns': mtime_ns,
+            'message_count': len(archive['rows']) - len(archive.get('fragments', {})),
+            'first_date': datetime.fromtimestamp(min(stamps)).strftime('%Y-%m-%d') if stamps else '',
+            'last_date': datetime.fromtimestamp(max(stamps)).strftime('%Y-%m-%d') if stamps else '',
+            'trash': sorted(self.trash.get(ident, set())),
+        }
+        try:
+            write_manifest(target, data)
+        except OSError as exc:
+            QMessageBox.warning(self, 'Registration failed',
+                                f'Could not write {target}\n\n{exc}\n\n'
+                                f'{Path(path).name} is not registered; the archive itself is unchanged.')
+            return None
+        self.registrations[path] = data
+        if str(target) not in self.registered_manifests: self.registered_manifests.append(str(target))
+        self.save_state()
+        self.log(f'Registered {Path(path).name}: {data["message_count"]:,} emails, '
+                 f'{data["first_date"] or "unknown"} to {data["last_date"] or "unknown"}.')
+        return data
+
+    def save_registration(self, path):
+        """Push Trash edits back into the archive's own manifest."""
+        if path in self.registrations: self.write_registration(path)
 
     def archive_menu(self, pos):
         item = self.tree.itemAt(pos)
         if item is None:
             menu = QMenu(self)
             menu.addAction('Open MBOX(s)...', self.open_files)
-            menu.addAction('Open Managed Archive...', self.open_managed_archives)
-            menu.addAction('Import Emails / MBOX Archives...', self.import_emails)
+            menu.addAction('Register Archive...', self.register_archive)
+            menu.addAction('Open Registered Archive...', self.open_registered)
             menu.exec(self.tree.viewport().mapToGlobal(pos))
             return
         choice = item.data(0, Qt.UserRole)
         if not choice or choice[0] not in self.archives: return
         path = choice[0]
         menu = QMenu(self)
-        imp = menu.addAction('Import Emails / MBOX Archives...')
-        imp.setEnabled(managed(path))
+        register = menu.addAction('Register in Library...')
+        register.setEnabled(path not in self.registrations)
+        forget = menu.addAction('Forget Registration...')
+        forget.setEnabled(path in self.registrations)
         exp = menu.addAction('Export MBOX (Exclude Trash)...')
         menu.addSeparator()
         loc = menu.addAction('Open File Location')
         menu.addSeparator()
         close = menu.addAction('Close Archive')
         action = menu.exec(self.tree.viewport().mapToGlobal(pos))
-        if action == imp: self.import_into(path)
+        if action == register: self.register_paths([path])
+        elif action == forget: self.forget_registration()
         elif action == exp: self.export_archive(path)
         elif action == loc: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
         elif action == close: self.close_archive(path)
@@ -1140,7 +1253,8 @@ class Viewer(QMainWindow):
     def close_archive(self, path):
         if self.busy() or path not in self.archives: return
         if QMessageBox.question(self, 'Close Archive',
-                f'Close {Path(path).name}?\n\nThe MBOX file will not be deleted or modified. Trash records will be retained.') != QMessageBox.Yes: return
+                f'Close {Path(path).name}?\n\nThe MBOX file will not be deleted or modified. '
+                'Trash records stay in the registration and are kept.') != QMessageBox.Yes: return
         archive = self.archives[path]
         selected = self.selected_archive()
         self.closed_archives.add(path)
@@ -1164,8 +1278,8 @@ class Viewer(QMainWindow):
 
     def update_counts(self, path):
         a = self.archives[path]; item = a['item']; total = len(a['rows']) - len(a.get('fragments', {}))
-        deleted = self.trash.get(a['id'], set()); n = sum(str(r[0]) in deleted for r in a['rows'])
-        item.setText(0, Path(path).name + (' [Managed]' if managed(path) else ' [Read-only]'))
+        deleted = self.trash.get(a['id'], set()); n = sum(r[6] in deleted for r in a['rows'])
+        item.setText(0, Path(path).name + (' [Library]' if path in self.registrations else ''))
         item.child(0).setText(0, f'All Emails ({total-n:,})'); item.child(1).setText(0, f'Trash ({n:,})')
 
     def update_actions(self):
@@ -1180,13 +1294,14 @@ class Viewer(QMainWindow):
     def change_trash(self, restore):
         choice = self.selected_archive()
         if not choice or choice[1] != ('trash' if restore else 'inbox'): return
-        path = choice[0]; keys = {str(self.model.key_at(i.row())) for i in self.table.selectionModel().selectedRows()}
-        if not keys: return
+        path = choice[0]; marks = {self.model.mark_at(i.row()) for i in self.table.selectionModel().selectedRows()}
+        if not marks: return
         deleted = self.trash.setdefault(self.archives[path]['id'], set())
-        if restore: deleted.difference_update(keys)
-        else: deleted.update(keys)
-        self.save_state(); self.update_counts(path); self.refresh_list()
-        self.log(f'{len(keys):,} emails ' + ('restored.' if restore else 'moved to Trash.'))
+        if restore: deleted.difference_update(marks)
+        else: deleted.update(marks)
+        self.save_state(); self.save_registration(path)
+        self.update_counts(path); self.refresh_list()
+        self.log(f'{len(marks):,} emails ' + ('restored.' if restore else 'moved to Trash.'))
 
     def move_to_trash(self): self.change_trash(False)
     def restore(self): self.change_trash(True)
@@ -1228,7 +1343,7 @@ class Viewer(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, 'Save attachment', name)
         if not path: return
         try:
-            if Path(path).exists() and (Path(path).suffix.lower() in ('.mbox', '.mbx') or managed(path) or any(Path(path).resolve() == Path(a).resolve() for a in self.archives)):
+            if Path(path).exists() and (Path(path).suffix.lower() in ('.mbox', '.mbx') or any(Path(path).resolve() == Path(a).resolve() for a in self.archives)):
                 QMessageBox.warning(self, 'Protected archive', 'Choose a different output file.'); return
             if Path(path).exists() and QMessageBox.question(self, 'Overwrite?', 'Replace existing file?') != QMessageBox.Yes: return
             Path(path).write_bytes(attachment_bytes(part))
@@ -1269,7 +1384,7 @@ class Viewer(QMainWindow):
         suffix = {'Email (*.eml)': '.eml', 'PDF (*.pdf)': '.pdf', 'Text (*.txt)': '.txt'}.get(chosen, '.eml')
         if Path(path).suffix.lower() not in ('.eml', '.pdf', '.txt'): path += suffix
         try:
-            if Path(path).exists() and (Path(path).suffix.lower() in ('.mbox', '.mbx') or managed(path) or any(Path(path).resolve() == Path(a).resolve() for a in self.archives)):
+            if Path(path).exists() and (Path(path).suffix.lower() in ('.mbox', '.mbx') or any(Path(path).resolve() == Path(a).resolve() for a in self.archives)):
                 QMessageBox.warning(self, 'Protected archive', 'Choose a different output file.'); return
             if Path(path).exists() and QMessageBox.question(self, 'Overwrite?', 'Replace existing file?') != QMessageBox.Yes: return
             if path.lower().endswith('.eml'):
@@ -1449,12 +1564,12 @@ class Viewer(QMainWindow):
         if self.busy() or path not in self.archives: return
         archive = self.archives[path]
         excluded = self.trash.get(archive['id'], set())
-        n = sum(str(r[0]) in excluded for r in archive['rows'])
+        n = sum(row[6] in excluded for row in archive['rows'])
         if QMessageBox.question(self, 'Export MBOX (Exclude Trash)', f'Total: {len(archive["rows"]):,}\nExcluded: {n:,}\nExported: {len(archive["rows"])-n:,}\n\nOriginal archive remains unchanged. Continue?') != QMessageBox.Yes: return
         destination, _ = QFileDialog.getSaveFileName(self, 'Save cleaned MBOX (original unchanged)', Path(path).stem+'_cleaned.mbox', 'MBOX (*.mbox)')
         if not destination: return
-        if Path(destination).exists() or managed(destination):
-            QMessageBox.warning(self, 'Original protected', 'Choose a new filename outside managed storage. Existing archives cannot be overwritten.'); return
+        if Path(destination).exists() or any(Path(destination).resolve() == Path(open_path).resolve() for open_path in self.archives):
+            QMessageBox.warning(self, 'Original protected', 'Choose a new filename. Existing files and open archives are never overwritten.'); return
         temp = destination+'.partial'
         try:
             if Path(temp).exists(): raise FileExistsError(f'Temporary output already exists: {temp}')
@@ -1462,9 +1577,9 @@ class Viewer(QMainWindow):
             excluded = self.trash.get(archive['id'], set())
             kept = 0
             try:
-                for key, *_ in archive['rows']:
-                    if str(key) in excluded: continue
-                    msg = archive['box'].get_message(key)
+                for row in archive['rows']:
+                    if row[6] in excluded: continue
+                    msg = archive['box'].get_message(row[0])
                     if msg is not None: out.add(msg); kept += 1
                 out.flush()
             finally: out.close()
@@ -1479,8 +1594,6 @@ class Viewer(QMainWindow):
             QMessageBox.information(self, "Export", "Wait for printing or PDF export to finish."); event.ignore(); return
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.information(self, 'Indexing', 'Please wait for indexing to finish before closing.'); event.ignore(); return
-        if self.import_thread is not None and self.import_thread.isRunning():
-            QMessageBox.information(self, 'Importing', 'Please wait for the import to finish before closing.'); event.ignore(); return
         try:
             self.save_state()
         except Exception as exc:

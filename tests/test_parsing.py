@@ -101,35 +101,71 @@ class FoldFragments(Base):
         self.assertEqual(M.fold_fragments(rows), {})
 
 
-class ArchiveId(Base):
-    def archive(self, name='id.mbox'):
-        return support.simple_mbox(self.dir / name, 1)
-
-    def test_stable_across_touch(self):
-        path = self.archive()
-        before = M.archive_id(path)
+class ArchiveIdentity(Base):
+    def test_key_follows_the_location_not_the_content(self):
+        path = support.simple_mbox(self.dir / 'id.mbox', 1)
+        before = M.archive_key(path)
         os.utime(path, None)
-        self.assertEqual(M.archive_id(path), before)
-
-    def test_stable_across_copy(self):
-        path = self.archive()
-        copy = self.dir / 'copy.mbox'
-        shutil.copy2(path, copy)
-        self.assertEqual(M.archive_id(copy), M.archive_id(path))
-
-    def test_changes_when_content_changes(self):
-        path = self.archive()
-        before = M.archive_id(path)
+        self.assertEqual(M.archive_key(path), before)
         path.write_bytes(path.read_bytes() + b"From a@x Mon Jan  1 00:00:01 2024\nFrom: B\n\nmore\n")
-        self.assertNotEqual(M.archive_id(path), before)
+        self.assertEqual(M.archive_key(path), before, 'an unregistered archive changed identity after an edit')
 
-    def test_distinguishes_archives_that_match_at_both_ends(self):
-        head = b"From a@x Mon Jan  1 00:00:00 2024\nFrom: A\n\n"
-        tail = b"tail" * 2000
-        a = self.dir / 'a.mbox'; a.write_bytes(head + b'X' * 20000 + tail)
-        b = self.dir / 'b.mbox'; b.write_bytes(head + b'X' * 10000 + b'Y' * 10000 + tail)
-        self.assertEqual(a.stat().st_size, b.stat().st_size)
-        self.assertNotEqual(M.archive_id(a), M.archive_id(b))
+    def test_key_distinguishes_locations(self):
+        copy = self.dir / 'copy.mbox'
+        shutil.copy2(support.simple_mbox(self.dir / 'one.mbox', 1), copy)
+        self.assertNotEqual(M.archive_key(self.dir / 'one.mbox'), M.archive_key(copy))
+
+    def test_mark_prefers_the_message_id(self):
+        box = mailbox.mbox(str(support.simple_mbox(self.dir / 'marks.mbox', 1)))
+        try:
+            marks = [M.message_mark(box.get_message(k)) for k in box.iterkeys()]
+        finally:
+            box.close()
+        self.assertEqual(marks, ['id:<simple0@example.com>'])
+
+    def test_mark_falls_back_to_a_content_digest(self):
+        path = self.dir / 'anon.mbox'
+        path.write_text('From a@x Mon Jan  1 00:00:00 2024\nFrom: A <a@x>\nSubject: s\n\nbody\n', encoding='utf-8')
+        box = mailbox.mbox(str(path))
+        try:
+            first, second = M.message_mark(box.get_message(0)), M.message_mark(box.get_message(0))
+        finally:
+            box.close()
+        self.assertTrue(first.startswith('sha:'))
+        self.assertEqual(len(first), len('sha:') + 32)
+        self.assertEqual(first, second, 'the fallback digest is not stable')
+
+
+class Manifest(Base):
+    def test_round_trip_beside_the_archive(self):
+        archive = support.simple_mbox(self.dir / 'reg.mbox', 2)
+        target = M.manifest_file(archive)
+        self.assertEqual(target.name, 'reg.mbox.json')
+        M.write_manifest(target, {'format': M.MANIFEST_FORMAT, 'id': 'abc', 'archive': 'reg.mbox', 'message_count': 2})
+        self.assertEqual(M.read_manifest(target)['message_count'], 2)
+        self.assertFalse(Path(str(target) + '.tmp').exists(), 'the temporary file was left behind')
+        self.assertEqual(M.resolve_manifest(target)[0], str(archive.resolve()))
+
+    def test_foreign_json_is_not_a_registration(self):
+        archive = support.simple_mbox(self.dir / 'other.mbox', 1)
+        M.manifest_file(archive).write_text('{"name": "something else"}', encoding='utf-8')
+        self.assertIsNone(M.read_manifest(M.manifest_file(archive)))
+
+    def test_resolution_falls_back_to_the_recorded_location(self):
+        archive = support.simple_mbox(self.dir / 'recorded.mbox', 1)
+        elsewhere = self.dir / 'elsewhere'; elsewhere.mkdir()
+        target = elsewhere / 'registration.json'
+        M.write_manifest(target, {'format': M.MANIFEST_FORMAT, 'id': 'x', 'archive': 'gone.mbox',
+                                  'registered_path': str(archive)})
+        self.assertEqual(M.resolve_manifest(target)[0], str(archive.resolve()))
+
+    def test_a_missing_archive_still_reports_its_registration(self):
+        target = self.dir / 'dangling.mbox.json'
+        M.write_manifest(target, {'format': M.MANIFEST_FORMAT, 'id': 'x', 'archive': 'gone.mbox',
+                                  'registered_path': str(self.dir / 'nowhere.mbox')})
+        archive, data = M.resolve_manifest(target)
+        self.assertIsNone(archive)
+        self.assertEqual(data['id'], 'x')
 
 
 class DateQuery(unittest.TestCase):

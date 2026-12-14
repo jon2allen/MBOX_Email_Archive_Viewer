@@ -42,17 +42,15 @@ class TempData:
 
     def __enter__(self):
         self.root = Path(tempfile.mkdtemp(prefix='mboxviewer-tests-'))
-        self.saved = (M.DATA_DIR, M.STATE, M.LEGACY_STATE, M.MANAGED, M.SEARCH_DB)
+        self.saved = (M.DATA_DIR, M.STATE, M.LEGACY_STATE, M.SEARCH_DB)
         M.DATA_DIR = self.root
         M.STATE = self.root / '.mbox_email_archive_viewer.json'
         M.LEGACY_STATE = self.root / '.legacy.json'
-        M.MANAGED = self.root / 'Managed Archives'
         M.SEARCH_DB = self.root / 'search.db'
-        M.MANAGED.mkdir(parents=True, exist_ok=True)
         return self.root
 
     def __exit__(self, *exc):
-        M.DATA_DIR, M.STATE, M.LEGACY_STATE, M.MANAGED, M.SEARCH_DB = self.saved
+        M.DATA_DIR, M.STATE, M.LEGACY_STATE, M.SEARCH_DB = self.saved
         shutil.rmtree(self.root, ignore_errors=True)
 
 

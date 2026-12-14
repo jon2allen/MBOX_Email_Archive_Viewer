@@ -1,4 +1,4 @@
-"""Window-level behaviour: table model, search, Trash, attachments, import."""
+"""Window-level behaviour: table model, search, Trash, attachments, registration."""
 import os
 import subprocess
 import unittest
@@ -31,7 +31,7 @@ class ViewerTest(unittest.TestCase):
 
     @staticmethod
     def busy(window):
-        threads = (window.worker, window.import_thread, window.index_thread)
+        threads = (window.worker, window.index_thread)
         return any(t is not None and t.isRunning() for t in threads)
 
     def open(self, *paths):
@@ -199,29 +199,100 @@ class ViewerTest(unittest.TestCase):
         self.assertEqual(calls, [], 'a dialog was opened for an empty selection')
         self.assertNotIn('critical', [entry[0] for entry in self.dialogs.seen])
 
-    # --- import ---------------------------------------------------------------
+    # --- registration ---------------------------------------------------------
 
-    def test_import_dedupes_into_a_managed_archive(self):
-        source = support.simple_mbox(self.root / 'source.mbox', 2)
-        import_dialogs = support.RecordedDialogs(question_answer=None)
-        with import_dialogs:
-            with support.patched(QFileDialog, 'getOpenFileNames', staticmethod(lambda *a, **k: ([str(source)], ''))), \
-                 support.patched(QInputDialog, 'getItem', staticmethod(lambda *a, **k: ('Create new archive', True))), \
-                 support.patched(QInputDialog, 'getText', staticmethod(lambda *a, **k: ('Imported', True))):
-                self.window.import_into()
-                managed = M.MANAGED / 'Imported.mbox'
-                self.assertTrue(support.wait_for(lambda: managed.exists() and self.window.import_thread is not None
-                                                 and not self.window.import_thread.isRunning(), 60),
-                                'import never finished')
-                self.assertEqual(support.count_messages(managed), 2)
+    def register(self, source):
+        self.window.register_paths([str(source)])
+        manifest = M.manifest_file(Path(source).resolve())
+        self.assertTrue(support.wait_for(manifest.exists, 60), 'no registration was written')
+        return manifest
 
-                before = managed.read_bytes()
-                import_dialogs.seen.clear()
-                with support.patched(QInputDialog, 'getItem', staticmethod(lambda *a, **k: ('Imported.mbox', True))):
-                    self.window.import_into()
-                    self.assertTrue(support.wait_for(
-                        lambda: 'Nothing imported' in import_dialogs.titles(), 60), 'duplicates were not reported')
-                self.assertEqual(managed.read_bytes(), before, 'archive changed despite nothing being imported')
+    def test_register_records_metadata_beside_the_archive(self):
+        source = support.simple_mbox(self.root / 'kept.mbox', 3)
+        before = source.read_bytes()
+        manifest = self.register(source)
+        data = M.read_manifest(manifest)
+        self.assertEqual(manifest.name, 'kept.mbox.json')
+        self.assertEqual(data['archive'], 'kept.mbox')
+        self.assertEqual(data['registered_path'], str(source.resolve()))
+        self.assertEqual(data['message_count'], 3)
+        self.assertEqual(data['first_date'], '2024-01-01')
+        self.assertEqual(data['last_date'], '2024-01-01')
+        self.assertEqual(data['size'], source.stat().st_size)
+        self.assertEqual(source.read_bytes(), before, 'the archive itself was rewritten')
+        self.assertFalse((M.DATA_DIR / 'Managed Archives').exists(), 'a copy was made in the application folder')
+        self.assertIn(str(manifest), self.window.registered_manifests)
+        self.assertEqual(self.window.archives[str(source.resolve())]['id'], data['id'])
+
+    def test_registered_archive_is_labelled_in_the_tree(self):
+        source = support.simple_mbox(self.root / 'labelled.mbox', 1)
+        self.register(source)
+        item = self.window.tree.topLevelItem(0)
+        self.assertEqual(item.text(0), 'labelled.mbox [Library]')
+
+    def test_registration_survives_reopening_the_window(self):
+        source = support.simple_mbox(self.root / 'reopen.mbox', 2)
+        self.register(source)
+        second = M.Viewer()
+        second.show()
+        self.addCleanup(second.close)
+        try:
+            self.assertTrue(support.wait_for(lambda: str(source.resolve()) in second.archives, 60),
+                            'the registered archive did not reopen from its manifest')
+            self.assertEqual(len(second.archives[str(source.resolve())]['rows']), 2)
+        finally:
+            support.wait_for(lambda: not self.busy(second), 30)
+
+    def test_trash_records_are_written_into_the_registration(self):
+        source = support.simple_mbox(self.root / 'trashed.mbox', 3)
+        manifest = self.register(source)
+        path = str(source.resolve())
+        self.select(0)
+        self.window.change_trash(False)
+        data = M.read_manifest(manifest)
+        self.assertEqual(len(data['trash']), 1, 'the Trash record did not reach the manifest')
+        self.assertTrue(data['trash'][0].startswith('id:'))
+        self.assertEqual(self.window.trash[self.window.archives[path]['id']], set(data['trash']))
+        self.assertEqual(self.window.model.rowCount(), 2)
+
+    def test_verify_reports_unchanged_then_changed_archives(self):
+        source = support.simple_mbox(self.root / 'verify.mbox', 2)
+        self.register(source)
+        self.dialogs.seen.clear()
+        self.window.verify_registrations()
+        self.assertIn('unchanged', ' '.join(text for _, _, text in self.dialogs.seen))
+        source.write_bytes(source.read_bytes() + b"From a@x Mon Jan  1 00:00:02 2024\nFrom: C\n\nlate\n")
+        self.dialogs.seen.clear()
+        self.window.verify_registrations()
+        self.assertIn('changed on disk', ' '.join(text for _, _, text in self.dialogs.seen))
+
+    def test_verify_flags_a_registration_whose_archive_is_gone(self):
+        source = support.simple_mbox(self.root / 'gone.mbox', 1)
+        self.register(source)
+        source.unlink()
+        self.dialogs.seen.clear()
+        self.window.verify_registrations()
+        self.assertIn('missing', ' '.join(text for _, _, text in self.dialogs.seen))
+
+    def test_forget_removes_the_registration_only(self):
+        source = support.simple_mbox(self.root / 'forget.mbox', 1)
+        manifest = self.register(source)
+        label = f'{source.name}  -  {self.window.registered_manifests[0]}'
+        with support.patched(QInputDialog, 'getItem', staticmethod(lambda *a, **k: (label, True))):
+            self.window.forget_registration()
+        self.assertFalse(manifest.exists())
+        self.assertTrue(source.exists(), 'forgetting deleted the archive')
+        self.assertNotIn(str(source.resolve()), self.window.registrations)
+        self.assertEqual(self.window.registered_manifests, [])
+
+    def test_registering_an_already_registered_archive_is_ignored(self):
+        source = support.simple_mbox(self.root / 'twice.mbox', 1)
+        manifest = self.register(source)
+        before = manifest.read_bytes()
+        self.window.register_paths([str(source)])
+        support.pump(300)
+        self.assertEqual(manifest.read_bytes(), before, 're-registering rewrote the manifest')
+        self.assertEqual(len(self.window.registered_manifests), 1)
 
 
 if __name__ == '__main__':
