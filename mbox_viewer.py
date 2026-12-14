@@ -728,7 +728,7 @@ class Viewer(QMainWindow):
             msg = self.archives[path]['box'].get_message(key)
             if msg is None: return
             self.current = (path, key); self.message = msg
-            self.remote = self.sender() in self.trusted and bool(self.sender())
+            self.remote = self.sender_address() in self.trusted and bool(self.sender_address())
             plain, rich, self.attachments = body_parts(msg)
             subject = decode(msg.get('Subject'))
             self.heading.setText(f'<b>{html.escape(subject)}</b><br>From: {html.escape(decode(msg.get("From")))}<br>To: {html.escape(decode(msg.get("To")))}<br>Date: {html.escape(decode(msg.get("Date")))}')
@@ -1026,7 +1026,7 @@ class Viewer(QMainWindow):
             page.settings().setAttribute(getattr(QWebEngineSettings.WebAttribute, name), False)
         return page
 
-    def sender(self):
+    def sender_address(self):
         return parseaddr(decode(self.message.get('From')))[1].casefold() if self.message else ''
 
     def load_images(self):
@@ -1034,14 +1034,14 @@ class Viewer(QMainWindow):
         if self.remote:
             self.remote = False; self.render_current(); return
         dialog = QMessageBox(self); dialog.setWindowTitle('Load external images?')
-        dialog.setText('Sender: ' + (self.sender() or '(unknown)'))
+        dialog.setText('Sender: ' + (self.sender_address() or '(unknown)'))
         dialog.setInformativeText('Remote images can disclose your IP address and that you opened this email. Sender addresses can be forged. Only proceed if you accept this risk.')
         once = dialog.addButton('This message only', QMessageBox.AcceptRole)
         always = dialog.addButton('Always allow this sender', QMessageBox.AcceptRole)
-        always.setEnabled(bool(self.sender()))
+        always.setEnabled(bool(self.sender_address()))
         dialog.addButton(QMessageBox.Cancel); dialog.exec()
         if dialog.clickedButton() not in (once, always): return
-        if dialog.clickedButton() == always: self.trusted.add(self.sender()); self.save_state()
+        if dialog.clickedButton() == always: self.trusted.add(self.sender_address()); self.save_state()
         self.remote = True; self.render_current()
 
     def manage_trusted(self):
@@ -1050,7 +1050,7 @@ class Viewer(QMainWindow):
         sender, ok = QInputDialog.getItem(self, 'Trusted senders', 'Select a sender to remove:', sorted(self.trusted), 0, False)
         if ok and QMessageBox.question(self, 'Remove trust?', sender) == QMessageBox.Yes:
             self.trusted.discard(sender); self.save_state()
-            if sender == self.sender(): self.remote = False; self.render_current()
+            if sender == self.sender_address(): self.remote = False; self.render_current()
 
     def render_current(self, *_):
         if self.message is not None:
