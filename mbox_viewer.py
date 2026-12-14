@@ -9,6 +9,7 @@ from email.parser import BytesParser
 from email.message import Message
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -29,7 +30,7 @@ from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QTreeWidget, QTreeWidgetItem, QTableView, QTextBrowser,
     QPushButton, QFileDialog, QMessageBox, QLineEdit, QLabel, QComboBox, QMenu, QHeaderView,
-    QAbstractItemView, QProgressBar, QTextEdit, QToolBar, QDialog, QDialogButtonBox, QFormLayout, QSizePolicy, QInputDialog, QListWidget, QListWidgetItem)
+    QAbstractItemView, QCheckBox, QProgressBar, QTextEdit, QToolBar, QDialog, QDialogButtonBox, QFormLayout, QSizePolicy, QInputDialog, QListWidget, QListWidgetItem)
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Preformatted
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.enums import TA_LEFT
@@ -135,6 +136,7 @@ DATA_DIR = Path.home() / APP
 LEGACY_STATE = Path.home() / '.mbox_email_archive_viewer.json'
 STATE = DATA_DIR / LEGACY_STATE.name
 MANAGED = DATA_DIR / 'Managed Archives'
+SEARCH_DB = DATA_DIR / 'search.db'
 
 def migrate_settings():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -313,6 +315,44 @@ class ScanThread(QThread):
             self.failed.emit(self.path, str(exc))
 
 
+class IndexThread(QThread):
+    """Builds the FTS5 body index for one archive, keyed by archive id."""
+    progress = Signal(int, int)
+    finished_index = Signal(str)
+    failed = Signal(str, str)
+    def __init__(self, db_path, archive, path):
+        super().__init__()
+        self.db_path, self.archive, self.path = db_path, archive, path
+    def run(self):
+        try:
+            conn = sqlite3.connect(self.db_path)
+            try:
+                conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS bodies USING fts5(archive UNINDEXED, key UNINDEXED, text, tokenize='unicode61')")
+                conn.execute('DELETE FROM bodies WHERE archive = ?', (self.archive,))
+                box = mailbox.mbox(self.path, create=False)
+                batch = []
+                try:
+                    total = len(box)
+                    for done, key in enumerate(box.iterkeys(), 1):
+                        msg = box.get_message(key)
+                        if msg is not None:
+                            plain, rich, _ = body_parts(msg)
+                            text = plain or plain_from_html(rich)
+                            if text and text.strip(): batch.append((self.archive, str(key), text))
+                        if len(batch) >= 500:
+                            conn.executemany('INSERT INTO bodies (archive, key, text) VALUES (?,?,?)', batch); batch = []
+                        if done % 500 == 0: self.progress.emit(done, total)
+                    if batch: conn.executemany('INSERT INTO bodies (archive, key, text) VALUES (?,?,?)', batch)
+                finally:
+                    box.close()
+                conn.commit()
+            finally:
+                conn.close()
+            self.finished_index.emit(self.archive)
+        except Exception as exc:
+            self.failed.emit(self.archive, str(exc))
+
+
 class ImportThread(QThread):
     """Builds the replacement managed archive in a temp file, off the UI thread."""
     built = Signal(str, object)
@@ -427,6 +467,8 @@ class Viewer(QMainWindow):
         self.profile.setUrlRequestInterceptor(self.interceptor)
         self.worker = None
         self.import_thread = None
+        self.index_thread = None
+        self.index_ready = {}
         self.current = None
         self.message = None
         self.attachments = []
@@ -572,6 +614,10 @@ class Viewer(QMainWindow):
         self.search_timer.timeout.connect(self.refresh_list)
         self.search.textChanged.connect(lambda *_: self.search_timer.start())
         toolbar.addWidget(self.search)
+        self.body_toggle = QCheckBox('Bodies')
+        self.body_toggle.setToolTip('Search message bodies. Builds a full-text index for the selected archive the first time.')
+        self.body_toggle.toggled.connect(self.toggle_body_search)
+        toolbar.addWidget(self.body_toggle)
 
         self.tree = QTreeWidget()
         self.tree.setHeaderLabel('Archives')
@@ -742,6 +788,7 @@ class Viewer(QMainWindow):
             item.setExpanded(True)
             if not self.tree.selectedItems(): self.tree.setCurrentItem(item)
             folded = len(self.archives[path]['fragments'])
+            if self.body_toggle.isChecked(): QTimer.singleShot(0, self.ensure_index)
             self.log(f'Indexed {len(rows) - folded:,} messages from {Path(path).name}.'
                      + (f' Folded {folded:,} unescaped "From " line(s) back into their parent message.' if folded else ''))
             if not rows:
@@ -764,6 +811,57 @@ class Viewer(QMainWindow):
         if not items: return None
         return items[0].data(0, Qt.UserRole)
 
+    def toggle_body_search(self, checked):
+        if checked: self.ensure_index()
+        else: self.refresh_list()
+
+    def ensure_index(self):
+        choice = self.selected_archive()
+        if not choice: self.refresh_list(); return
+        path = choice[0]; archive = self.archives.get(path)
+        if not archive: self.refresh_list(); return
+        if self.index_ready.get(archive['id']): self.refresh_list(); return
+        if self.index_thread is not None and self.index_thread.isRunning(): return
+        SEARCH_DB.parent.mkdir(parents=True, exist_ok=True)
+        self.index_thread = IndexThread(str(SEARCH_DB), archive['id'], path)
+        self.index_thread.progress.connect(self.index_progress)
+        self.index_thread.finished_index.connect(self.index_finished)
+        self.index_thread.failed.connect(self.index_failed)
+        self.scan_progress_bar.setRange(0, 0)
+        self.scan_progress_bar.setVisible(True)
+        self.status.setText(f'Indexing message bodies for {Path(path).name} - please wait...')
+        self.index_thread.start()
+
+    def index_progress(self, done, total):
+        self.scan_progress_bar.setRange(0, max(1, total))
+        self.scan_progress_bar.setValue(done)
+        self.status.setText(f'Indexing message bodies: {done:,} of {total:,}...')
+
+    def index_finished(self, archive_id):
+        self.index_ready[archive_id] = True
+        self.scan_progress_bar.setVisible(False)
+        self.refresh_list()
+
+    def index_failed(self, archive_id, message):
+        self.scan_progress_bar.setVisible(False)
+        self.body_toggle.setChecked(False)
+        QMessageBox.critical(self, 'Body search unavailable', message)
+
+    def body_match_keys(self, archive, query):
+        """Keys matching the query in the body index, or None when not applicable."""
+        if not query or not self.index_ready.get(archive['id']): return None
+        terms = re.findall(r'\w+', query)
+        if not terms: return None
+        expression = ' AND '.join('"' + t.replace('"', '""') + '"' for t in terms)
+        try:
+            conn = sqlite3.connect(str(SEARCH_DB))
+            try:
+                found = {row[0] for row in conn.execute('SELECT key FROM bodies WHERE archive = ? AND bodies MATCH ?', (archive['id'], expression))}
+            finally:
+                conn.close()
+        except sqlite3.Error: return set()
+        return {int(k) for k in found if str(k).lstrip('-').isdigit()}
+
     def refresh_list(self, *_):
         self.table.blockSignals(True); self.model.set_rows([])
         self.current = None; self.message = None; self.attachments = []; self.current_extra = ''
@@ -779,7 +877,11 @@ class Viewer(QMainWindow):
                 query = self.search.text().casefold()
                 deleted = self.trash.get(archive['id'], set())
                 fragments = archive.get('fragments', {})
-                rows = [(key, sender, recipient, subject, date, attached) for key, sender, recipient, subject, date, attached in archive['rows'] if key not in fragments and (str(key) in deleted) == (mode == 'trash') and query in (sender+' '+recipient+' '+subject+' '+date).casefold()]
+                body_hits = self.body_match_keys(archive, self.search.text()) if self.body_toggle.isChecked() else None
+                rows = [(key, sender, recipient, subject, date, attached) for key, sender, recipient, subject, date, attached in archive['rows']
+                        if key not in fragments
+                        and (str(key) in deleted) == (mode == 'trash')
+                        and (query in (sender+' '+recipient+' '+subject+' '+date).casefold() or (body_hits is not None and key in body_hits))]
                 rows = sort_rows(rows, self.sort_specs)
                 self.model.set_rows(rows)
                 self.log(f'{len(rows):,} messages shown · {Path(path).name} · {mode}')
@@ -813,6 +915,8 @@ class Viewer(QMainWindow):
             QMessageBox.information(self, 'Indexing', 'Please wait for indexing to finish.'); return True
         if self.import_thread is not None and self.import_thread.isRunning():
             QMessageBox.information(self, 'Importing', 'Please wait for the import to finish.'); return True
+        if self.index_thread is not None and self.index_thread.isRunning():
+            QMessageBox.information(self, 'Indexing', 'Please wait for body indexing to finish.'); return True
         return False
 
     def open_settings(self):
