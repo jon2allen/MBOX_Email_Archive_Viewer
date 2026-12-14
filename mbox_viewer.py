@@ -20,8 +20,9 @@ from functools import lru_cache
 from pathlib import Path
 
 import bleach
-from PySide6.QtCore import Qt, QThread, Signal, QByteArray, QUrl, QTimer, QAbstractTableModel
-from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage, QWebEngineSettings, QWebEngineUrlRequestInterceptor, QWebEngineUrlRequestInfo
+from PySide6.QtCore import Qt, QThread, Signal, QByteArray, QBuffer, QUrl, QTimer, QAbstractTableModel
+from PySide6.QtWebEngineCore import (QWebEngineProfile, QWebEnginePage, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
+    QWebEngineUrlRequestInfo, QWebEngineUrlRequestJob, QWebEngineUrlScheme, QWebEngineUrlSchemeHandler)
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtGui import QAction, QKeySequence, QTextDocument, QDesktopServices
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
@@ -34,16 +35,56 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.enums import TA_LEFT
 from reportlab.lib import colors
 
+VIEW_SCHEME = 'mboxview'
+ALLOWED_SCHEMES = ('data', 'about', VIEW_SCHEME)
+
+
+def register_view_scheme():
+    """Register the private scheme used to hand rendered mail to Chromium.
+
+    setHtml() caps documents at 2 MB; serving them from a scheme handler
+    avoids the string round trip entirely.
+    """
+    scheme = QWebEngineUrlScheme(VIEW_SCHEME.encode('ascii'))
+    scheme.setSyntax(QWebEngineUrlScheme.Syntax.Host)
+    scheme.setFlags(QWebEngineUrlScheme.Flag.SecureScheme | QWebEngineUrlScheme.Flag.LocalAccessAllowed)
+    try: QWebEngineUrlScheme.registerScheme(scheme)
+    except ValueError: pass
+
+
+class HtmlSchemeHandler(QWebEngineUrlSchemeHandler):
+    """Serves the last rendered messages by token, keeping only recent ones."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.documents = {}
+    def put(self, token, markup):
+        self.documents[token] = QByteArray(markup.encode('utf-8', 'replace'))
+        while len(self.documents) > 8:
+            self.documents.pop(next(iter(self.documents)))
+        return QUrl(f'{VIEW_SCHEME}://{token}')
+    def requestStarted(self, job):
+        body = self.documents.get(job.requestUrl().host())
+        if body is None:
+            job.fail(QWebEngineUrlRequestJob.Error.UrlNotFound); return
+        buffer = QBuffer(job)
+        buffer.setData(body)
+        buffer.open(QBuffer.OpenModeFlag.ReadOnly)
+        job.reply(b'text/html', buffer)
+
+
 class OfflineInterceptor(QWebEngineUrlRequestInterceptor):
     def interceptRequest(self, info):
-        if info.requestUrl().scheme() not in ('data', 'about') and not (getattr(self, 'allow_images', False) and info.requestUrl().scheme() in ('https', 'http') and info.resourceType() == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeImage):
+        if info.requestUrl().scheme() not in ALLOWED_SCHEMES and not (getattr(self, 'allow_images', False) and info.requestUrl().scheme() in ('https', 'http') and info.resourceType() == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeImage):
             info.block(True)
 
 class OfflinePage(QWebEnginePage):
     def acceptNavigationRequest(self, url, kind, main):
-        return url.scheme() in ('data', 'about') and kind != QWebEnginePage.NavigationType.NavigationTypeLinkClicked
+        return url.scheme() in ALLOWED_SCHEMES and kind != QWebEnginePage.NavigationType.NavigationTypeLinkClicked
     def createWindow(self, kind):
         return None
+
+register_view_scheme()
+
 
 @lru_cache(maxsize=None)
 def date_key(value):
@@ -359,6 +400,8 @@ class Viewer(QMainWindow):
         self.fit_mode = None
         self.render_generation = 0
         self.profile = QWebEngineProfile(self)
+        self.handler = HtmlSchemeHandler(self)
+        self.profile.installUrlSchemeHandler(VIEW_SCHEME.encode('ascii'), self.handler)
         self.interceptor = OfflineInterceptor(self.profile)
         self.profile.setUrlRequestInterceptor(self.interceptor)
         self.worker = None
@@ -1059,7 +1102,7 @@ class Viewer(QMainWindow):
             self.interceptor.allow_images = self.remote
             self.privacy_label.setText('Remote images allowed for this message.' if self.remote else 'External content blocked for privacy.')
             self.image_button.setText('Block Images' if self.remote else 'Load Images')
-            self.viewer.setHtml(render_html(self.message, self.mode.currentText(), remote=self.remote))
+            self.viewer.setUrl(self.handler.put(f'm{self.render_generation}', render_html(self.message, self.mode.currentText(), remote=self.remote)))
 
     def loaded_message(self, ok):
         if not ok: return
@@ -1161,7 +1204,7 @@ class Viewer(QMainWindow):
             if ok: page.printToPdf(finish)
             else: finish(QByteArray())
         page.loadFinished.connect(loaded)
-        page.setHtml(render_html(self.message, self.mode.currentText(), True))
+        page.setUrl(self.handler.put(f'p{id(page)}', render_html(self.message, self.mode.currentText(), True)))
 
     def print_message(self):
         if self.message is None: return
@@ -1174,7 +1217,7 @@ class Viewer(QMainWindow):
             if not ok: QMessageBox.warning(self, 'Print', 'Printing failed.')
         view.printFinished.connect(done)
         view.loadFinished.connect(lambda ok: getattr(view, "print_", getattr(view, "print", None))(printer) if ok else done(False))
-        view.setHtml(render_html(self.message, self.mode.currentText(), True))
+        view.setUrl(self.handler.put(f'p{id(view)}', render_html(self.message, self.mode.currentText(), True)))
 
     def export_cleaned(self):
         choice = self.selected_archive()
